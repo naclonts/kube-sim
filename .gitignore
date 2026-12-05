@@ -1,0 +1,25 @@
+# KWOK runtime, binaries & local tool cache
+/bin/
+/.kwok/
+/.cache/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.log
+.env
+.env.local

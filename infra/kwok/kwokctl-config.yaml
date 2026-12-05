@@ -1,0 +1,41 @@
+apiVersion: config.kwok.x-k8s.io/v1alpha1
+kind: KwokctlConfiguration
+options:
+  bindAddress: 127.0.0.1
+  cacheDir: /home/nathan/projects/kube-sim/.kwok/cache
+  kwokControllerBinary: /home/nathan/projects/kube-sim/bin/kwok
+  disableQPSLimits: true
+  quietPull: true
+  etcdQuotaBackendSize: 8Gi
+  runtimes:
+    - binary
+componentsPatches:
+  - name: kube-apiserver
+    extraArgs:
+      - key: max-requests-inflight
+        value: "1600"
+      - key: max-mutating-requests-inflight
+        value: "800"
+  - name: kube-controller-manager
+    extraArgs:
+      - key: kube-api-qps
+        value: "500"
+      - key: kube-api-burst
+        value: "1000"
+  - name: kube-scheduler
+    extraArgs:
+      - key: kube-api-qps
+        value: "500"
+      - key: kube-api-burst
+        value: "1000"
+---
+apiVersion: config.kwok.x-k8s.io/v1alpha1
+kind: KwokConfiguration
+options:
+  cidr: 10.0.0.0/16
+  nodeStatusUpdateFrequencyMilliseconds: 10000
+  nodeLeaseDurationSeconds: 40
+  nodeLeaseParallelism: 16
+  nodePlayStageParallelism: 16
+  podPlayStageParallelism: 32
+  podsOnNodeSyncParallelism: 8
