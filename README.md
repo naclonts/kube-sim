@@ -15,7 +15,8 @@
 
 | Component | Path | Endpoint / Output | Description |
 | :--- | :--- | :--- | :--- |
-| **KWOK Control Plane** | `infra/kwok/`, `scripts/cluster.sh` | `.kwok/clusters/kube-sim/kubeconfig` | Binary-mode `etcd` + `kube-apiserver` + `kube-scheduler` + `kwok-controller` (`v0.7.0`, QPS/burst tuned) |
+| **Full-Stack Launcher** | `scripts/run.sh`, `scripts/stop.sh` | `make run` / `make stop` | One-command bootstrap & lifecycle for KWOK, seeder, FastAPI backend, and Vite UI |
+| **KWOK Control Plane** | `infra/kwok/`, `scripts/cluster.sh` | `./.kwok/clusters/kube-sim/kubeconfig` | Binary-mode `etcd` + `kube-apiserver` + `kube-scheduler` + `kwok-controller` (`v0.7.0`, QPS/burst tuned) |
 | **Async Scenario Seeder** | `scripts/seeder/`, `scripts/seed.sh` | Namespace `kube-sim-workloads` | High-concurrency `aiohttp` + `orjson` seeder creating 500–5,000 nodes + `/status` extended resources + workloads |
 | **Backend Bridge & Simulator** | `backend/` | `http://127.0.0.1:8765` | FastAPI K8s watcher, deterministic GPU/MIG/shared slot mapper, 1 Hz NumPy utilization ticker, X-Ray failure classifier |
 | **High-Scale Web UI** | `ui/` | `http://127.0.0.1:5173` | `<canvas>` Spine/Rack topology overview + `@tanstack/react-virtual` Node Inspector cards + Click-to-Highlight X-Ray |
@@ -26,17 +27,30 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete wire schema 
 
 ## Quickstart
 
-### 1. Install KWOK Binaries & Start the Simulated K8s Cluster
+### Single-Command Launch (`make run`)
+Start the entire stack (auto-installs KWOK binaries & local dependencies if missing, brings up the `kube-sim` KWOK cluster, seeds `default-500` on first boot, and launches FastAPI `:8765` + Vite `:5173`):
+```bash
+make run
+```
+Open **`http://127.0.0.1:5173`** in your browser. Press **`Ctrl+C`** (or run `make stop` from another terminal) to cleanly stop the UI, backend, and KWOK control-plane processes.
+
+To launch or force-reseed with a specific scenario preset:
+```bash
+make run PRESET=fragmented-hotspot RESEED=1
+```
+
+---
+
+### Individual Component Commands
+
+#### 1. Install KWOK Binaries & Manage Cluster Lifecycle
 ```bash
 make install-kwok
 make cluster-up
 ```
-This downloads `kwokctl` and `kwok` (`v0.7.0`, `linux/amd64`) into `./bin/`, starts the `kube-sim` cluster using `--runtime=binary` (no Docker daemon required), ensures namespace `kube-sim-workloads` exists, and writes the kubeconfig to:
-```text
-/home/nathan/projects/kube-sim/.kwok/clusters/kube-sim/kubeconfig
-```
+This downloads `kwokctl` and `kwok` (`v0.7.0`, `linux/amd64`) into `./bin/`, starts the `kube-sim` cluster using `--runtime=binary` (no Docker daemon required), ensures namespace `kube-sim-workloads` exists, and writes the kubeconfig to `./.kwok/clusters/kube-sim/kubeconfig`.
 
-### 2. Seed a Cluster Scenario
+#### 2. Seed a Cluster Scenario
 ```bash
 # Default 500-node heterogeneous AI fleet
 make seed PRESET=default-500
@@ -49,13 +63,12 @@ make seed PRESET=stress-5000
 
 Inspect live Kubernetes nodes and scheduler decisions directly with `kubectl`:
 ```bash
-export KUBECONFIG=/home/nathan/projects/kube-sim/.kwok/clusters/kube-sim/kubeconfig
+export KUBECONFIG="$PWD/.kwok/clusters/kube-sim/kubeconfig"
 kubectl get nodes -L kube-sim.io/node-pool,nvidia.com/gpu.product,kube-sim.io/spine | head -n 20
 kubectl -n kube-sim-workloads get pods -o wide | head -n 30
 ```
 
-### 3. Launch Backend & Web Visualizer
-In two terminals:
+#### 3. Run Backend & Web Visualizer Separately
 ```bash
 # Terminal 1 — FastAPI bridge & 1 Hz simulator (:8765)
 make backend
@@ -63,7 +76,6 @@ make backend
 # Terminal 2 — Vite React visualizer (:5173)
 make ui
 ```
-Open **`http://127.0.0.1:5173`** in your browser. Click any `Unschedulable` or `Pending` workload in the queue to activate **X-Ray Fit Mode** across all 500–5,000 nodes, or switch presets live from the UI toolbar.
 
 ---
 
@@ -81,7 +93,9 @@ Open **`http://127.0.0.1:5173`** in your browser. Click any `Unschedulable` or `
 ## Lifecycle & Test Commands
 
 ```bash
+make run              # Start full stack (KWOK + Seeder + Backend + UI); Ctrl+C stops all
+make stop             # Stop UI (:5173), Backend (:8765), and pause KWOK cluster processes
 make cluster-status   # Check KWOK cluster health, node count, pod count, and active preset
-make test             # Run seeder blueprint & backend test suites
-make cluster-down     # Tear down the KWOK cluster cleanly
+make test             # Run seeder, backend, and UI test suites
+make cluster-down     # Delete the KWOK cluster and wipe its state
 ```

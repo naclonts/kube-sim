@@ -1,37 +1,47 @@
 SHELL := /usr/bin/env bash
-REPO_ROOT := /home/nathan/projects/kube-sim
+REPO_ROOT := $(CURDIR)
 KUBECONFIG ?= $(REPO_ROOT)/.kwok/clusters/kube-sim/kubeconfig
 PRESET ?= default-500
+RESEED ?= 0
+KEEP_CLUSTER ?= 0
 UV_CACHE_DIR := $(REPO_ROOT)/.cache/uv
 
-.PHONY: help install-kwok cluster-up cluster-down cluster-status seed \
+.PHONY: help run stop install-kwok cluster-up cluster-down cluster-status seed \
         backend backend-dev ui ui-dev test
 
 help:
 	@echo "kube-sim developer commands:"
-	@echo "  make install-kwok             Download kwokctl & kwok v0.7.0 into ./bin/"
-	@echo "  make cluster-up               Create/start KWOK cluster 'kube-sim' (--runtime=binary)"
-	@echo "  make cluster-down             Delete KWOK cluster 'kube-sim'"
-	@echo "  make cluster-status           Show live KWOK cluster & workload status"
-	@echo "  make seed [PRESET=...]        Seed scenario (default-500|fragmented-hotspot|stress-2500|stress-5000)"
-	@echo "  make backend / backend-dev    Run FastAPI backend bridge on http://127.0.0.1:8765"
-	@echo "  make ui / ui-dev              Run Vite web visualizer on http://127.0.0.1:5173"
-	@echo "  make test                     Run seeder, backend, and UI test suites"
+	@echo "  make run [PRESET=...] [RESEED=1]  Start full stack (KWOK + Seeder + Backend :8765 + UI :5173)"
+	@echo "  make stop                         Stop UI, Backend, and pause KWOK cluster processes"
+	@echo "  make install-kwok                 Download kwokctl & kwok v0.7.0 into ./bin/"
+	@echo "  make cluster-up                   Create/start KWOK cluster 'kube-sim' (--runtime=binary)"
+	@echo "  make cluster-down                 Delete KWOK cluster 'kube-sim'"
+	@echo "  make cluster-status               Show live KWOK cluster & workload status"
+	@echo "  make seed [PRESET=...]            Seed scenario (default-500|fragmented-hotspot|stress-2500|stress-5000)"
+	@echo "  make backend / backend-dev        Run FastAPI backend bridge on http://127.0.0.1:8765"
+	@echo "  make ui / ui-dev                  Run Vite web visualizer on http://127.0.0.1:5173"
+	@echo "  make test                         Run seeder, backend, and UI test suites"
+
+run:
+	PRESET="$(PRESET)" RESEED="$(RESEED)" KEEP_CLUSTER="$(KEEP_CLUSTER)" "$(REPO_ROOT)/scripts/run.sh"
+
+stop:
+	"$(REPO_ROOT)/scripts/stop.sh"
 
 install-kwok:
-	$(REPO_ROOT)/scripts/install-kwok.sh
+	"$(REPO_ROOT)/scripts/install-kwok.sh"
 
 cluster-up:
-	$(REPO_ROOT)/scripts/cluster.sh up
+	"$(REPO_ROOT)/scripts/cluster.sh" up
 
 cluster-down:
-	$(REPO_ROOT)/scripts/cluster.sh down
+	"$(REPO_ROOT)/scripts/cluster.sh" down
 
 cluster-status:
-	$(REPO_ROOT)/scripts/cluster.sh status
+	"$(REPO_ROOT)/scripts/cluster.sh" status
 
 seed:
-	$(REPO_ROOT)/scripts/seed.sh --preset $(PRESET)
+	"$(REPO_ROOT)/scripts/seed.sh" --preset "$(PRESET)"
 
 backend backend-dev:
 	@export KUBECONFIG="$(KUBECONFIG)" UV_CACHE_DIR="$(UV_CACHE_DIR)"; \
@@ -45,7 +55,7 @@ ui ui-dev:
 	npm --prefix "$(REPO_ROOT)/ui" run dev
 
 test:
-	$(REPO_ROOT)/scripts/seeder/.venv/bin/python -m unittest discover -s $(REPO_ROOT)/scripts/seeder/tests -p "test_*.py"
+	"$(REPO_ROOT)/scripts/seeder/.venv/bin/python" -m unittest discover -s "$(REPO_ROOT)/scripts/seeder/tests" -p "test_*.py"
 	@if [[ -x "$(REPO_ROOT)/backend/.venv/bin/pytest" ]]; then \
 		cd "$(REPO_ROOT)/backend" && .venv/bin/pytest -o cache_dir="$(REPO_ROOT)/.cache/pytest"; \
 	elif [[ -f "$(REPO_ROOT)/backend/pyproject.toml" ]]; then \

@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="/home/nathan/projects/kube-sim"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export KWOK_WORKDIR="${REPO_ROOT}/.kwok"
 export PATH="${REPO_ROOT}/bin:${PATH}"
 
 CLUSTER_NAME="kube-sim"
 CONFIG_PATH="${REPO_ROOT}/infra/kwok/kwokctl-config.yaml"
+KWOK_BIN="${REPO_ROOT}/bin/kwok"
 CLUSTER_DIR="${KWOK_WORKDIR}/clusters/${CLUSTER_NAME}"
 KUBECONFIG_PATH="${CLUSTER_DIR}/kubeconfig"
 WORKLOAD_NS="kube-sim-workloads"
 
 ensure_binaries() {
-  if [[ ! -x "${REPO_ROOT}/bin/kwokctl" || ! -x "${REPO_ROOT}/bin/kwok" ]]; then
+  if [[ ! -x "${REPO_ROOT}/bin/kwokctl" || ! -x "${KWOK_BIN}" ]]; then
     "${REPO_ROOT}/scripts/install-kwok.sh"
   fi
 }
@@ -53,6 +54,16 @@ ensure_namespace() {
   fi
 }
 
+create_cluster() {
+  kwokctl create cluster \
+    --name "${CLUSTER_NAME}" \
+    --runtime=binary \
+    --config="${CONFIG_PATH}" \
+    --kwok-controller-binary="${KWOK_BIN}" \
+    --wait 120s \
+    --timeout 240s </dev/null
+}
+
 cmd_up() {
   ensure_binaries
   mkdir -p "${KWOK_WORKDIR}"
@@ -62,26 +73,16 @@ cmd_up() {
     if apiserver_ready; then
       echo "[cluster] Cluster '${CLUSTER_NAME}' is already running."
     else
-      echo "[cluster] Cluster '${CLUSTER_NAME}' exists but apiserver is not reachable; starting..."
+      echo "[cluster] Starting existing KWOK cluster '${CLUSTER_NAME}'..."
       if ! kwokctl start cluster --name "${CLUSTER_NAME}" --wait 60s --timeout 90s </dev/null; then
         echo "[cluster] Recreating unhealthy cluster '${CLUSTER_NAME}'..."
         kwokctl delete cluster --name "${CLUSTER_NAME}" </dev/null || true
-        kwokctl create cluster \
-          --name "${CLUSTER_NAME}" \
-          --runtime=binary \
-          --config="${CONFIG_PATH}" \
-          --wait 120s \
-          --timeout 240s </dev/null
+        create_cluster
       fi
     fi
   else
     echo "[cluster] Creating KWOK cluster '${CLUSTER_NAME}' (--runtime=binary)..."
-    kwokctl create cluster \
-      --name "${CLUSTER_NAME}" \
-      --runtime=binary \
-      --config="${CONFIG_PATH}" \
-      --wait 120s \
-      --timeout 240s </dev/null
+    create_cluster
   fi
 
   wait_for_apiserver
@@ -92,8 +93,31 @@ cmd_up() {
   echo "[cluster] KUBECONFIG=${KUBECONFIG_PATH}"
 }
 
+cmd_stop() {
+  if [[ ! -x "${REPO_ROOT}/bin/kwokctl" ]]; then
+    echo "[cluster] Cluster '${CLUSTER_NAME}' is not installed/running."
+    return 0
+  fi
+  if cluster_exists; then
+    if apiserver_ready; then
+      echo "[cluster] Stopping KWOK cluster '${CLUSTER_NAME}'..."
+      kwokctl stop cluster --name "${CLUSTER_NAME}" </dev/null
+      echo "[cluster] Cluster '${CLUSTER_NAME}' stopped (state preserved)."
+    else
+      # Call stop idempotently in case individual child daemons are still running
+      kwokctl stop cluster --name "${CLUSTER_NAME}" </dev/null >/dev/null 2>&1 || true
+      echo "[cluster] Cluster '${CLUSTER_NAME}' is already stopped."
+    fi
+  else
+    echo "[cluster] Cluster '${CLUSTER_NAME}' does not exist."
+  fi
+}
+
 cmd_down() {
-  ensure_binaries
+  if [[ ! -x "${REPO_ROOT}/bin/kwokctl" ]]; then
+    echo "[cluster] Cluster '${CLUSTER_NAME}' is already down."
+    return 0
+  fi
   if cluster_exists; then
     echo "[cluster] Deleting KWOK cluster '${CLUSTER_NAME}'..."
     kwokctl delete cluster --name "${CLUSTER_NAME}" </dev/null
@@ -104,8 +128,7 @@ cmd_down() {
 }
 
 cmd_status() {
-  ensure_binaries
-  if ! cluster_exists; then
+  if [[ ! -x "${REPO_ROOT}/bin/kwokctl" ]] || ! cluster_exists; then
     echo "[cluster] STATUS: down (cluster '${CLUSTER_NAME}' does not exist)"
     return 0
   fi
@@ -115,8 +138,8 @@ cmd_status() {
   fi
 
   if ! apiserver_ready; then
-    echo "[cluster] STATUS: degraded (cluster '${CLUSTER_NAME}' exists, apiserver unreachable)"
-    return 1
+    echo "[cluster] STATUS: stopped (cluster '${CLUSTER_NAME}' exists, control plane stopped)"
+    return 0
   fi
 
   local nodes pods preset
@@ -140,6 +163,9 @@ case "${ACTION}" in
   up)
     cmd_up
     ;;
+  stop)
+    cmd_stop
+    ;;
   down)
     cmd_down
     ;;
@@ -150,7 +176,7 @@ case "${ACTION}" in
     cmd_kubeconfig
     ;;
   *)
-    echo "Usage: $0 {up|down|status|kubeconfig}" >&2
+    echo "Usage: $0 {up|stop|down|status|kubeconfig}" >&2
     exit 2
     ;;
 esac

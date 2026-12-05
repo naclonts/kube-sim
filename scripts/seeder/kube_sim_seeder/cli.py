@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from kube_sim_seeder.k8s_client import AsyncK8sClient
@@ -16,7 +17,8 @@ from kube_sim_seeder.scenarios import (
     generate_scenario,
 )
 
-DEFAULT_KUBECONFIG = "/home/nathan/projects/kube-sim/.kwok/clusters/kube-sim/kubeconfig"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_KUBECONFIG = str(REPO_ROOT / ".kwok" / "clusters" / "kube-sim" / "kubeconfig")
 
 
 def _build_node_status_patch(node: NodeSpecPlan, idx: int, now_iso: str) -> dict[str, Any]:

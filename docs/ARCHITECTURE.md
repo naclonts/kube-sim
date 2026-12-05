@@ -20,13 +20,13 @@ Phase 1 is split into **three isolated work packages**. Do **not** create or edi
 
 | Resource | Canonical Value |
 | :--- | :--- |
-| **Repository Root** | `/home/nathan/projects/kube-sim` |
-| **KWOK Binaries** | `/home/nathan/projects/kube-sim/bin/kwokctl` & `/home/nathan/projects/kube-sim/bin/kwok` (`v0.7.0`, `linux/amd64`) |
-| **KWOK Workdir (`KWOK_WORKDIR`)** | `/home/nathan/projects/kube-sim/.kwok` |
+| **Repository Root** | `<repo-root>` (`$PWD`) |
+| **KWOK Binaries** | `./bin/kwokctl` & `./bin/kwok` (`v0.7.0`, `linux/amd64`) |
+| **KWOK Workdir (`KWOK_WORKDIR`)** | `./.kwok` (`$PWD/.kwok`) |
 | **Cluster Name** | `kube-sim` (`--runtime=binary`) |
-| **Default Kubeconfig Path** | `/home/nathan/projects/kube-sim/.kwok/clusters/kube-sim/kubeconfig` |
+| **Default Kubeconfig Path** | `./.kwok/clusters/kube-sim/kubeconfig` |
 | **Workload Namespace** | `kube-sim-workloads` |
-| **Seeder CLI Entrypoint** | `/home/nathan/projects/kube-sim/scripts/seed.sh --preset <preset_id>` |
+| **Seeder CLI Entrypoint** | `./scripts/seed.sh --preset <preset_id>` |
 | **Backend Server (`uvicorn`)** | `http://127.0.0.1:8765` |
 | **Frontend Dev Server (`vite`)** | `http://127.0.0.1:5173` (proxies `/api` -> `http://127.0.0.1:8765` and `/ws` -> `ws://127.0.0.1:8765`) |
 
@@ -42,11 +42,11 @@ Phase 1 is split into **three isolated work packages**. Do **not** create or edi
 WP-A MUST provide executable (`chmod +x`) scripts:
 1. `./scripts/install-kwok.sh`: Idempotently downloads `kwokctl-linux-amd64` and `kwok-linux-amd64` (`v0.7.0`) from `https://github.com/kubernetes-sigs/kwok/releases/download/v0.7.0/...` into `./bin/kwokctl` and `./bin/kwok`.
 2. `./scripts/cluster.sh <up|down|status|kubeconfig>`:
-   - Sets `export KWOK_WORKDIR="/home/nathan/projects/kube-sim/.kwok"` and `export PATH="/home/nathan/projects/kube-sim/bin:$PATH"`.
-   - `up`: Creates cluster `kube-sim` with `--runtime=binary --config=/home/nathan/projects/kube-sim/infra/kwok/kwokctl-config.yaml` if not already running, waits for `kube-apiserver` readiness, ensures namespace `kube-sim-workloads` exists, and prints kubeconfig location.
+   - Sets `export KWOK_WORKDIR="${REPO_ROOT}/.kwok"` and `export PATH="${REPO_ROOT}/bin:$PATH"`.
+   - `up`: Creates cluster `kube-sim` with `--runtime=binary --config="${REPO_ROOT}/infra/kwok/kwokctl-config.yaml"` if not already running, waits for `kube-apiserver` readiness, ensures namespace `kube-sim-workloads` exists, and prints kubeconfig location.
    - Tuned `infra/kwok/kwokctl-config.yaml`: Configure elevated QPS/burst on `kube-apiserver`, `kube-controller-manager`, `kube-scheduler`, and `kwok` (e.g., `--kube-api-qps=500`, `--kube-api-burst=1000` on scheduler/controller/kwok, and `--max-requests-inflight=1600 --max-mutating-requests-inflight=800` on `kube-apiserver`) so 500–5,000 nodes seed in seconds without client-side throttling.
 3. `./scripts/seed.sh --preset <preset_id>`:
-   - Runs the standalone Python seeder (`uv run --project /home/nathan/projects/kube-sim/scripts/seeder ...`) against `KUBECONFIG` (defaulting to `/home/nathan/projects/kube-sim/.kwok/clusters/kube-sim/kubeconfig`).
+   - Runs the standalone Python seeder (`uv run --project "${REPO_ROOT}/scripts/seeder" ...`) against `KUBECONFIG` (defaulting to `./.kwok/clusters/kube-sim/kubeconfig`).
    - Cleanly deletes existing Pods in `kube-sim-workloads` and reconciles/replaces simulated KWOK Nodes (`kwok.x-k8s.io/node=fake`), records the active preset on namespace `kube-sim-workloads` annotation `kube-sim.io/active-preset: "<preset_id>"`, seeds Nodes + `/status` capacities, and seeds Workloads.
 4. Root `Makefile` targets: `install-kwok`, `cluster-up`, `cluster-down`, `seed` (`PRESET ?= default-500`), `backend-dev`, `ui-dev`, `test`.
 
@@ -135,7 +135,7 @@ metadata:
 ## 4. Backend Snapshot, Simulator & Diagnostics Contract (WP-B)
 
 ### 4.1 Core Responsibilities
-1. **Live K8s Sync**: Connect to `KUBECONFIG` (env `KUBECONFIG`, fallback `/home/nathan/projects/kube-sim/.kwok/clusters/kube-sim/kubeconfig`). If kubeconfig is missing or apiserver is down/restarting, do NOT crash—stay healthy on `:8765` with `clusterConnected: false` and retry every `2s`, immediately syncing once the KWOK cluster comes up.
+1. **Live K8s Sync**: Connect to `KUBECONFIG` (env `KUBECONFIG`, fallback `<repo-root>/.kwok/clusters/kube-sim/kubeconfig`). If kubeconfig is missing or apiserver is down/restarting, do NOT crash—stay healthy on `:8765` with `clusterConnected: false` and retry every `2s`, immediately syncing once the KWOK cluster comes up.
 2. **Deterministic GPU/MIG/Shared Slot Mapper**:
    - Build each node's `gpuLines` from its labels, `status.capacity`, and `kube-sim.io/mig-layout` (or `time-slice-replicas`).
    - Map `Running` pods bound to that node (`spec.nodeName == node.name`) sorted by `(creationTimestamp, name)`:
@@ -164,7 +164,7 @@ metadata:
 - `GET /api/health` -> `HealthResponse`
 - `GET /api/snapshot` -> `ClusterSnapshot` (enable FastAPI `GZipMiddleware(minimum_size=1000)`)
 - `GET /api/scenarios` -> `ScenariosResponse`
-- `POST /api/scenarios/{preset_id}/apply` -> Validates `preset_id in {"default-500", "fragmented-hotspot", "stress-2500", "stress-5000"}`, spawns `/home/nathan/projects/kube-sim/scripts/seed.sh --preset <preset_id>` asynchronously if not already seeding, broadcasts `seeding_status` on WebSocket, and triggers a fresh `snapshot` broadcast when complete.
+- `POST /api/scenarios/{preset_id}/apply` -> Validates `preset_id in {"default-500", "fragmented-hotspot", "stress-2500", "stress-5000"}`, spawns `<repo-root>/scripts/seed.sh --preset <preset_id>` asynchronously if not already seeding, broadcasts `seeding_status` on WebSocket, and triggers a fresh `snapshot` broadcast when complete.
 - `GET /api/diagnose/{workload_id}` -> `WorkloadDiagnosis` (evaluates every node in the cluster against one representative pod of `workload_id` + gang/rack requirements so UI Click-to-Highlight X-Ray renders exact per-node rejection codes across all 500–5,000 nodes).
 
 ### 4.3 WebSocket Protocol (`WS /ws/stream`)

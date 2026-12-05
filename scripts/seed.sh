@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="/home/nathan/projects/kube-sim"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SEEDER_DIR="${REPO_ROOT}/scripts/seeder"
 DEFAULT_KUBECONFIG="${REPO_ROOT}/.kwok/clusters/kube-sim/kubeconfig"
 
