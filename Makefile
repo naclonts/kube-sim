@@ -16,7 +16,7 @@ help:
 	@echo "  make seed [PRESET=...]        Seed scenario (default-500|fragmented-hotspot|stress-2500|stress-5000)"
 	@echo "  make backend / backend-dev    Run FastAPI backend bridge on http://127.0.0.1:8765"
 	@echo "  make ui / ui-dev              Run Vite web visualizer on http://127.0.0.1:5173"
-	@echo "  make test                     Run seeder and backend test suites"
+	@echo "  make test                     Run seeder, backend, and UI test suites"
 
 install-kwok:
 	$(REPO_ROOT)/scripts/install-kwok.sh
@@ -51,3 +51,5 @@ test:
 	elif [[ -f "$(REPO_ROOT)/backend/pyproject.toml" ]]; then \
 		UV_CACHE_DIR="$(UV_CACHE_DIR)" uv run --project "$(REPO_ROOT)/backend" pytest -o cache_dir="$(REPO_ROOT)/.cache/pytest"; \
 	fi
+	npm_config_cache="$(REPO_ROOT)/.cache/npm" npm --prefix "$(REPO_ROOT)/ui" run typecheck
+	npm_config_cache="$(REPO_ROOT)/.cache/npm" npm --prefix "$(REPO_ROOT)/ui" run test
