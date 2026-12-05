@@ -1,0 +1,287 @@
+export type GpuMode = "whole" | "mig" | "time-sliced" | "none";
+export type WorkloadPhase = "Running" | "Pending" | "Unschedulable";
+
+export type FailureCategory =
+  | "NONE"
+  | "FRAGMENTED_GPU"
+  | "NVLINK_DOMAIN_SPLIT"
+  | "STRANDED_BY_CPU"
+  | "STRANDED_BY_RAM"
+  | "MIG_PROFILE_MISMATCH"
+  | "TOPOLOGY_RACK_MISMATCH"
+  | "INSUFFICIENT_TOTAL_GPU"
+  | "GANG_QUORUM_WAIT"
+  | "SCHEDULER_QUEUE";
+
+export type NodeFitCode =
+  | "FIT"
+  | "CPU_ONLY_NODE"
+  | "WRONG_GPU_SKU"
+  | "MIG_MODE_MISMATCH"
+  | "INSUFFICIENT_FREE_GPU"
+  | "NVLINK_DOMAIN_SPLIT"
+  | "STRANDED_BY_CPU"
+  | "STRANDED_BY_RAM"
+  | "TOPOLOGY_MISMATCH";
+
+export interface GpuLine {
+  lineId: string;
+  physicalGpuIndex: number;
+  nvlinkDomainId: number;
+  profile: string;
+  gpuEquivalent: number;
+  vramCapacityMiB: number;
+  allocated: boolean;
+  podName: string | null;
+  workloadId: string | null;
+  workloadType: string | null;
+  utilProfile: string | null;
+  computeUtilPct: number;
+  vramAllocatedMiB: number;
+  vramUtilPct: number;
+}
+
+export interface NodeSnapshot {
+  name: string;
+  spine: string;
+  rack: string;
+  zone: string;
+  nodePool: string;
+  networkTier: string;
+  gpuProduct: string;
+  gpuMode: GpuMode;
+  migStrategy: string;
+  physicalGpuCount: number;
+  nvlinkDomainSize: number;
+  hourlyCostUsd: number;
+  ready: boolean;
+
+  // Host CPU Line
+  cpuCapacityCores: number;
+  cpuAllocatedCores: number;
+  cpuUtilPct: number;
+
+  // Host RAM Line
+  ramCapacityMiB: number;
+  ramAllocatedMiB: number;
+  ramUtilPct: number;
+
+  // Per-GPU / MIG / Time-Sliced Lines
+  gpuLines: GpuLine[];
+
+  // Fast Summary Fields for 5,000-node Canvas & Filtering
+  totalGpuEquivalents: number;
+  allocatedGpuEquivalents: number;
+  freeGpuEquivalents: number;
+  freeWholeGpus: number;
+  avgGpuComputeUtilPct: number;
+  avgGpuVramUtilPct: number;
+  isFragmented: boolean;
+  isStrandedByCpuOrRam: boolean;
+  isIdleHoarded: boolean;
+  podCount: number;
+}
+
+export interface WorkloadPodSummary {
+  name: string;
+  phase: WorkloadPhase;
+  nodeName: string | null;
+  schedulerMessage: string | null;
+}
+
+export interface WorkloadItem {
+  workloadId: string;
+  workloadType: string;
+  priorityClass: string;
+  utilProfile: string;
+  phase: WorkloadPhase;
+  failureCategory: FailureCategory;
+  schedulerMessage: string | null;
+
+  // Gang / Replica Metadata
+  isGang: boolean;
+  gangId: string | null;
+  totalPods: number;
+  runningPods: number;
+  pendingPods: number;
+  unschedulablePods: number;
+
+  // Per-Pod Resource Request
+  perPodGpuRequest: number;
+  gpuResourceName: string;
+  targetGpuSku: string | null;
+  nvlinkContiguous: boolean;
+  requiredSpine: string | null;
+  requiredRackTopology: boolean;
+  perPodCpuCores: number;
+  perPodRamMiB: number;
+  createdAtEpochMs: number;
+
+  pods: WorkloadPodSummary[];
+}
+
+export interface SkuBreakdown {
+  gpuProduct: string;
+  nodeCount: number;
+  totalGpus: number;
+  allocatedGpus: number;
+  freeGpus: number;
+  computeUtilPct: number;
+  fragmentedGpus: number;
+  strandedGpus: number;
+}
+
+export interface ClusterMetrics {
+  nodeCount: number;
+  gpuNodeCount: number;
+  cpuOnlyNodeCount: number;
+
+  totalGpuEquivalents: number;
+  allocatedGpuEquivalents: number;
+  freeGpuEquivalents: number;
+
+  gpuAllocationPct: number;
+  gpuComputeUtilPct: number;
+  gpuVramUtilPct: number;
+  idleAllocatedWastePct: number;
+
+  cpuAllocationPct: number;
+  cpuUtilPct: number;
+  ramAllocationPct: number;
+  ramUtilPct: number;
+
+  // Fragmentation & Stranding Math
+  expectedFragmentedGpus: number;
+  fragmentationIndexPct: number;
+  strandedGpus: number;
+  idleHoardedGpus: number;
+  effectiveGoodputScore: number;
+  totalHourlyCostUsd: number;
+
+  // Workload Queue Counts
+  runningPods: number;
+  pendingPods: number;
+  unschedulablePods: number;
+  unschedulableByCategory: Record<string, number>;
+  skuBreakdown: SkuBreakdown[];
+}
+
+export interface ClusterSnapshot {
+  seq: number;
+  timestampMs: number;
+  clusterConnected: boolean;
+  activePreset: string | null;
+  seedingInProgress: boolean;
+  metrics: ClusterMetrics;
+  nodes: NodeSnapshot[];
+  workloads: WorkloadItem[];
+}
+
+// [nodeName, cpuUtilPct, ramUtilPct, gpuLineComputePcts[], gpuLineVramPcts[]]
+export type NodeUtilTuple = [string, number, number, number[], number[]];
+
+export type ServerWsMessage =
+  | {
+      type: "snapshot";
+      snapshot: ClusterSnapshot;
+    }
+  | {
+      type: "tick";
+      seq: number;
+      timestampMs: number;
+      clusterConnected: boolean;
+      activePreset: string | null;
+      seedingInProgress: boolean;
+      metrics: ClusterMetrics;
+      nodeUtils: NodeUtilTuple[];
+    }
+  | {
+      type: "seeding_status";
+      seedingInProgress: boolean;
+      presetId: string | null;
+      message: string;
+    };
+
+export interface ScenarioPresetInfo {
+  presetId: string;
+  title: string;
+  nodeCount: number;
+  description: string;
+}
+
+export interface ScenariosResponse {
+  presets: ScenarioPresetInfo[];
+  activePreset: string | null;
+  seedingInProgress: boolean;
+  lastSeedError: string | null;
+}
+
+export interface HealthResponse {
+  status: "ok";
+  clusterConnected: boolean;
+  activePreset: string | null;
+  seedingInProgress: boolean;
+  nodeCount: number;
+  podCount: number;
+  serverTimeMs: number;
+}
+
+export interface NodeFitEvaluation {
+  nodeName: string;
+  spine: string;
+  rack: string;
+  fit: boolean;
+  code: NodeFitCode;
+  detail: string;
+}
+
+export interface WorkloadDiagnosis {
+  workloadId: string;
+  failureCategory: FailureCategory;
+  headline: string;
+  fitNodeCount: number;
+  rejectedByCode: Record<string, number>;
+  nodeEvaluations: NodeFitEvaluation[];
+}
+
+// UI-level view & filter types
+export type CanvasColorMode =
+  | "util-vs-alloc"
+  | "waste"
+  | "stranding-frag"
+  | "sku"
+  | "xray";
+
+export type NodeQuickFilter =
+  | "all"
+  | "fragmented"
+  | "stranded"
+  | "idle-hoarded"
+  | "free-gpu"
+  | "xray-fit"
+  | "xray-nearmiss";
+
+export type NodeSortBy =
+  | "topology"
+  | "gpu-util-desc"
+  | "idle-waste-desc"
+  | "free-gpu-desc"
+  | "cpu-util-desc";
+
+export interface NodeFilterState {
+  search: string;
+  quickFilter: NodeQuickFilter;
+  sku: string; // "all" or exact gpuProduct
+  mode: "all" | GpuMode;
+  spine: string | null;
+  rack: string | null;
+  xrayCode: NodeFitCode | null;
+  sortBy: NodeSortBy;
+}
+
+export type ConnectionState =
+  | "connecting"
+  | "live"
+  | "reconnecting"
+  | "backend-unreachable"
+  | "offline-preview";
