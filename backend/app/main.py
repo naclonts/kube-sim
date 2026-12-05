@@ -1,0 +1,100 @@
+"""FastAPI entrypoint for kube-sim backend bridge, simulator, and diagnostics engine."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import orjson
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import Response
+
+from app.schemas import (
+    ClusterSnapshot,
+    HealthResponse,
+    ScenarioApplyResponse,
+    ScenariosResponse,
+    WorkloadDiagnosis,
+)
+from app.state_manager import ClusterStateManager
+
+
+class FastORJSONResponse(Response):
+    media_type = "application/json"
+
+    def render(self, content: Any) -> bytes:
+        return orjson.dumps(content)
+
+
+def create_app(state_manager: ClusterStateManager | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        mgr = state_manager if state_manager is not None else ClusterStateManager()
+        app.state.manager = mgr
+        await mgr.start()
+        try:
+            yield
+        finally:
+            await mgr.stop()
+
+    app = FastAPI(
+        title="kube-sim Backend",
+        version="0.1.0",
+        default_response_class=FastORJSONResponse,
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+    def _mgr(request: Request) -> ClusterStateManager:
+        return request.app.state.manager  # type: ignore[no-any-return]
+
+    @app.get("/api/health", response_model=HealthResponse)
+    async def get_health(request: Request) -> HealthResponse:
+        return _mgr(request).get_health()
+
+    @app.get("/api/snapshot", response_model=ClusterSnapshot)
+    async def get_snapshot(request: Request) -> ClusterSnapshot:
+        return _mgr(request).get_snapshot()
+
+    @app.get("/api/scenarios", response_model=ScenariosResponse)
+    async def get_scenarios(request: Request) -> ScenariosResponse:
+        return _mgr(request).get_scenarios()
+
+    @app.post("/api/scenarios/{preset_id}/apply", response_model=ScenarioApplyResponse)
+    @app.post("/api/scenarios/{preset_id}", response_model=ScenarioApplyResponse)
+    async def apply_scenario(preset_id: str, request: Request) -> ScenarioApplyResponse:
+        return await _mgr(request).apply_scenario(preset_id)
+
+    @app.get("/api/diagnose/{workload_id}", response_model=WorkloadDiagnosis)
+    async def get_workload_diagnosis(workload_id: str, request: Request) -> WorkloadDiagnosis:
+        return _mgr(request).diagnose(workload_id)
+
+    @app.websocket("/ws/stream")
+    async def ws_stream(websocket: WebSocket) -> None:
+        mgr: ClusterStateManager = websocket.app.state.manager
+        await mgr.register_ws_client(websocket)
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            mgr.unregister_ws_client(websocket)
+
+    return app
+
+
+app = create_app()
