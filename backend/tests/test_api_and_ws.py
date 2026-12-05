@@ -42,8 +42,9 @@ def test_rest_endpoints_gzip_cors_and_wire_contract() -> None:
         phase_rank = {"Unschedulable": 0, "Pending": 1, "Running": 2}
         wl_ranks = [phase_rank[w.phase] for w in snap.workloads]
         assert wl_ranks == sorted(wl_ranks)
-        # Pod list capped at 16
-        assert all(len(w.pods) <= 16 for w in snap.workloads)
+        # Pod list is uncapped: every pod of a workload is listed
+        assert all(len(w.pods) <= w.totalPods for w in snap.workloads)
+        assert any(len(w.pods) > 0 for w in snap.workloads)
         # Metrics invariants
         assert sum(snap.metrics.unschedulableByCategory.values()) == snap.metrics.unschedulablePods
         assert snap.metrics.expectedFragmentedGpus >= snap.metrics.strandedGpus

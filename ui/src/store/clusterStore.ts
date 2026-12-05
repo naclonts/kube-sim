@@ -26,7 +26,10 @@ import type {
   ScenarioPresetInfo,
   ServerWsMessage,
   WorkloadDiagnosis,
+  YamlTarget,
 } from "../types/cluster";
+
+export type ActiveView = "nodes" | "workloads";
 
 const EMPTY_METRICS: ClusterMetrics = {
   nodeCount: 0,
@@ -99,6 +102,11 @@ export interface ClusterStoreState {
   scrollTargetNodeName: string | null;
   scrollRequestSeq: number;
 
+  // Top-level view, YAML inspector target and workload focus (Workloads view)
+  activeView: ActiveView;
+  yamlTarget: YamlTarget | null;
+  focusedWorkloadId: string | null;
+  focusRequestSeq: number;
   // X-Ray Workload Diagnosis state
   selectedWorkloadId: string | null;
   diagnosisLoading: boolean;
@@ -150,6 +158,10 @@ export class ClusterStore {
       scrollTargetNodeName: null,
       scrollRequestSeq: 0,
 
+      activeView: "nodes",
+      yamlTarget: null,
+      focusedWorkloadId: null,
+      focusRequestSeq: 0,
       selectedWorkloadId: null,
       diagnosisLoading: false,
       diagnosisError: null,
@@ -669,6 +681,23 @@ export class ClusterStore {
         spine,
         rack,
       },
+    });
+  }
+
+  setActiveView(view: ActiveView): void {
+    this.emit({ activeView: view });
+  }
+
+  openYaml(target: YamlTarget | null): void {
+    this.emit({ yamlTarget: target });
+  }
+
+  // Jump to the Workloads view and expand/scroll to one workload.
+  focusWorkload(workloadId: string): void {
+    this.emit({
+      activeView: "workloads",
+      focusedWorkloadId: workloadId,
+      focusRequestSeq: this.state.focusRequestSeq + 1,
     });
   }
 

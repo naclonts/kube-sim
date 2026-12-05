@@ -3,7 +3,23 @@ import type {
   HealthResponse,
   ScenariosResponse,
   WorkloadDiagnosis,
+  YamlKind,
+  YamlManifestResponse,
 } from "../types/cluster";
+
+export async function fetchYaml(
+  kind: YamlKind,
+  name: string,
+  includeManagedFields: boolean,
+  signal?: AbortSignal
+): Promise<YamlManifestResponse> {
+  const url = `/api/yaml/${kind}/${encodeURIComponent(name)}?include_managed_fields=${includeManagedFields}`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    throw new Error(`GET /api/yaml/${kind}/${name} failed (${res.status})`);
+  }
+  return (await res.json()) as YamlManifestResponse;
+}
 
 export async function fetchSnapshot(signal?: AbortSignal): Promise<ClusterSnapshot> {
   const res = await fetch("/api/snapshot", { signal });

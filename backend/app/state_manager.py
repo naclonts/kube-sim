@@ -28,6 +28,7 @@ from app.diagnostics import (
 )
 from app.k8s_client import AsyncK8sClient, WatchExpiredError
 from app.k8s_parser import ParsedNode, ParsedPod, parse_k8s_node, parse_k8s_pod
+from app.manifests import render_node, render_pod, render_workload
 from app.metrics import (
     StaticClusterMetrics,
     compose_cluster_metrics,
@@ -43,6 +44,7 @@ from app.schemas import (
     ScenariosResponse,
     WorkloadDiagnosis,
     WorkloadItem,
+    YamlManifestResponse,
 )
 from app.simulator import TickSimulationResult, VectorizedUtilizationSimulator
 from app.slot_mapper import build_node_snapshot
@@ -267,6 +269,30 @@ class ClusterStateManager:
             diag_index=self._diag_index,
             node_rack_by_name=self._node_rack_by_name,
         )
+
+    def yaml_for_node(self, name: str, include_managed_fields: bool = False) -> YamlManifestResponse:
+        raw = self._raw_nodes.get(name)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"Node '{name}' not found in cluster state")
+        return render_node(raw, include_managed_fields)
+
+    def yaml_for_pod(self, name: str, include_managed_fields: bool = False) -> YamlManifestResponse:
+        raw = self._raw_pods.get(name)
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"Pod '{name}' not found in cluster state")
+        return render_pod(raw, include_managed_fields)
+
+    def yaml_for_workload(
+        self, workload_id: str, include_managed_fields: bool = False
+    ) -> YamlManifestResponse:
+        wl = self._workloads_by_id.get(workload_id)
+        if wl is None:
+            raise HTTPException(
+                status_code=404, detail=f"Workload '{workload_id}' not found in cluster state"
+            )
+        _, parsed_pods = self._wl_pods_lookup[workload_id]
+        raw_pods = [self._raw_pods[p.name] for p in parsed_pods if p.name in self._raw_pods]
+        return render_workload(wl, raw_pods, include_managed_fields)
 
     async def apply_scenario(self, preset_id: str) -> ScenarioApplyResponse:
         if preset_id not in VALID_PRESET_IDS:

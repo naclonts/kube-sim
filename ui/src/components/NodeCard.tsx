@@ -1,4 +1,5 @@
-import { AlertTriangle, Cpu, Crosshair, HardDrive, Layers } from "lucide-react";
+import { AlertTriangle, Cpu, Crosshair, FileCode2, HardDrive, Layers } from "lucide-react";
+import { clusterStore } from "../store/clusterStore";
 import type {
   GpuLine,
   NodeFitEvaluation,
@@ -199,14 +200,28 @@ export function NodeCard({
             </div>
           </div>
 
-          <span
-            className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${skuBadgeClasses(
-              node.gpuProduct,
-              node.gpuMode
-            )}`}
-          >
-            {shortSkuLabel(node.gpuProduct)}
-          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              aria-label={`View YAML for ${node.name}`}
+              title="View Node YAML"
+              onClick={(e) => {
+                e.stopPropagation();
+                clusterStore.openYaml({ kind: "node", name: node.name });
+              }}
+              className="rounded border border-amber-500/35 bg-amber-500/10 p-0.5 text-amber-200 hover:bg-amber-500/25 transition"
+            >
+              <FileCode2 className="h-3 w-3" />
+            </button>
+            <span
+              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${skuBadgeClasses(
+                node.gpuProduct,
+                node.gpuMode
+              )}`}
+            >
+              {shortSkuLabel(node.gpuProduct)}
+            </span>
+          </div>
         </div>
 
         {/* 2. X-Ray Diagnostic Banner (when workload diagnosis is active) */}

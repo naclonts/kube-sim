@@ -285,3 +285,18 @@ export type ConnectionState =
   | "reconnecting"
   | "backend-unreachable"
   | "offline-preview";
+
+export interface YamlManifestResponse {
+  kind: "Node" | "Pod" | "Workload";
+  name: string;
+  namespace: string | null;
+  yaml: string;
+  highlights: string[];
+}
+
+export type YamlKind = "node" | "pod" | "workload";
+
+export interface YamlTarget {
+  kind: YamlKind;
+  name: string;
+}

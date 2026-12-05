@@ -266,3 +266,11 @@ class WorkloadDiagnosis(WireModel):
     fitNodeCount: int
     rejectedByCode: dict[str, int]
     nodeEvaluations: list[NodeFitEvaluation]
+
+
+class YamlManifestResponse(WireModel):
+    kind: Literal["Node", "Pod", "Workload"]
+    name: str
+    namespace: str | None
+    yaml: str
+    highlights: list[str]

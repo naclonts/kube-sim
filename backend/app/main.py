@@ -18,6 +18,7 @@ from app.schemas import (
     ScenarioApplyResponse,
     ScenariosResponse,
     WorkloadDiagnosis,
+    YamlManifestResponse,
 )
 from app.state_manager import ClusterStateManager
 
@@ -79,6 +80,24 @@ def create_app(state_manager: ClusterStateManager | None = None) -> FastAPI:
     @app.get("/api/diagnose/{workload_id}", response_model=WorkloadDiagnosis)
     async def get_workload_diagnosis(workload_id: str, request: Request) -> WorkloadDiagnosis:
         return _mgr(request).diagnose(workload_id)
+
+    @app.get("/api/yaml/node/{node_name}", response_model=YamlManifestResponse)
+    async def get_node_yaml(
+        node_name: str, request: Request, include_managed_fields: bool = False
+    ) -> YamlManifestResponse:
+        return _mgr(request).yaml_for_node(node_name, include_managed_fields)
+
+    @app.get("/api/yaml/pod/{pod_name}", response_model=YamlManifestResponse)
+    async def get_pod_yaml(
+        pod_name: str, request: Request, include_managed_fields: bool = False
+    ) -> YamlManifestResponse:
+        return _mgr(request).yaml_for_pod(pod_name, include_managed_fields)
+
+    @app.get("/api/yaml/workload/{workload_id}", response_model=YamlManifestResponse)
+    async def get_workload_yaml(
+        workload_id: str, request: Request, include_managed_fields: bool = False
+    ) -> YamlManifestResponse:
+        return _mgr(request).yaml_for_workload(workload_id, include_managed_fields)
 
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket) -> None:

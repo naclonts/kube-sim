@@ -38,7 +38,7 @@ export function WorkloadsPanel() {
   const diagnosisError = useClusterStore((s) => s.diagnosisError);
   const activeXrayCodeFilter = useClusterStore((s) => s.filters.xrayCode);
 
-  const [activeTab, setActiveTab] = useState<WorkloadPhase | "Blocked">(
+  const [activeTab, setActiveTab] = useState<WorkloadPhase | "Blocked" | "All">(
     "Blocked"
   );
   const [categoryFilter, setCategoryFilter] = useState<FailureCategory | "ALL">(
@@ -96,7 +96,9 @@ export function WorkloadsPanel() {
   const visibleWorkloads = useMemo(() => {
     const q = search.trim().toLowerCase();
     return workloads.filter((w) => {
-      if (activeTab === "Blocked") {
+      if (activeTab === "All") {
+        // no phase filter
+      } else if (activeTab === "Blocked") {
         if (w.phase !== "Unschedulable" && w.phase !== "Pending") return false;
       } else if (w.phase !== activeTab) {
         return false;
@@ -139,7 +141,18 @@ export function WorkloadsPanel() {
         </div>
 
         {/* Phase Tabs: All Blocked | Unschedulable | Pending (Gang) | Running */}
-        <div className="grid grid-cols-4 gap-1 rounded-lg border border-slate-800 bg-panel-950 p-0.5 font-mono text-[10px]">
+        <div className="grid grid-cols-5 gap-1 rounded-lg border border-slate-800 bg-panel-950 p-0.5 font-mono text-[10px]">
+          <button
+            type="button"
+            onClick={() => setActiveTab("All")}
+            className={`rounded py-1 px-1.5 transition text-center ${
+              activeTab === "All"
+                ? "bg-slate-800 text-white font-semibold"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            All ({workloads.length})
+          </button>
           <button
             type="button"
             onClick={() => setActiveTab("Blocked")}
@@ -445,11 +458,23 @@ function WorkloadCard({
           </div>
         </div>
 
-        <span
-          className={`shrink-0 rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${failMeta.badgeClass}`}
-        >
-          {workload.phase === "Running" ? "Running" : failMeta.shortLabel}
-        </span>
+        <div className="flex shrink-0 flex-col items-end gap-1">
+          <span
+            className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${failMeta.badgeClass}`}
+          >
+            {workload.phase === "Running" ? "Running" : failMeta.shortLabel}
+          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              clusterStore.openYaml({ kind: "workload", name: workload.workloadId });
+            }}
+            className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[9px] text-amber-200 hover:bg-amber-500/20"
+          >
+            {"{ }"} YAML
+          </button>
+        </div>
       </div>
 
       {/* Resource Request Strip */}

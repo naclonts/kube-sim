@@ -690,7 +690,7 @@ def build_workloads_and_diagnoses(
                 nodeName=p.node_name,
                 schedulerMessage=p.scheduler_message,
             )
-            for p in wl_pods_sorted[:16]
+            for p in wl_pods_sorted
         ]
 
         item = WorkloadItem(

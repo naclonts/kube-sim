@@ -4,6 +4,7 @@ import {
   Cpu,
   Crosshair,
   DollarSign,
+  FileCode2,
   HardDrive,
   Network,
   Server,
@@ -24,6 +25,7 @@ export function NodeInspectorDrawer() {
   // Subscribe to tickVersion for live 1Hz telemetry inside open inspector
   useClusterStore((s) => s.tickVersion);
   const diagnosisByNode = useClusterStore((s) => s.diagnosisByNode);
+  const workloads = useClusterStore((s) => s.workloads);
 
   const node = clusterStore.getNodeByName(inspectedNodeName);
   if (!node) return null;
@@ -80,6 +82,43 @@ export function NodeInspectorDrawer() {
     avgVram: p.slots.length > 0 ? p.avgVram / p.slots.length : 0,
   }));
 
+  // All pods on this node (GPU and CPU-only): workloads carry nodeName per pod,
+  // gpuLines add the slot/util detail for GPU pods.
+  const slotsByPod = new Map(placementsList.map((p) => [p.podName, p]));
+  const nodePods: Array<{
+    name: string;
+    workloadId: string | null;
+    workloadType: string | null;
+    utilProfile: string | null;
+    slotCount: number;
+  }> = [];
+  const seenPods = new Set<string>();
+  for (const wl of workloads) {
+    for (const p of wl.pods) {
+      if (p.nodeName !== node.name) continue;
+      seenPods.add(p.name);
+      nodePods.push({
+        name: p.name,
+        workloadId: wl.workloadId,
+        workloadType: wl.workloadType,
+        utilProfile: wl.utilProfile,
+        slotCount: slotsByPod.get(p.name)?.slots.length ?? 0,
+      });
+    }
+  }
+  // Slot-bound pods not (yet) reflected in workloads.
+  for (const p of placementsList) {
+    if (seenPods.has(p.podName)) continue;
+    nodePods.push({
+      name: p.podName,
+      workloadId: p.workloadId,
+      workloadType: p.workloadType,
+      utilProfile: p.utilProfile,
+      slotCount: p.slots.length,
+    });
+  }
+  nodePods.sort((a, b) => a.name.localeCompare(b.name));
+
   const effectiveGpuCount =
     (node.totalGpuEquivalents * Math.max(0, node.avgGpuComputeUtilPct)) / 100;
   const effectiveHourlyPerActiveGpu =
@@ -126,14 +165,24 @@ export function NodeInspectorDrawer() {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => clusterStore.inspectNode(null)}
-          aria-label="Close Node Inspector"
-          className="rounded-md border border-slate-800 bg-slate-900 p-1 text-slate-400 hover:text-white hover:bg-slate-800 transition"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => clusterStore.openYaml({ kind: "node", name: node.name })}
+            aria-label="View Node YAML"
+            className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 font-mono text-[10px] text-amber-200 hover:bg-amber-500/20 transition"
+          >
+            <FileCode2 className="h-3 w-3" /> {"{ }"} YAML
+          </button>
+          <button
+            type="button"
+            onClick={() => clusterStore.inspectNode(null)}
+            aria-label="Close Node Inspector"
+            className="rounded-md border border-slate-800 bg-slate-900 p-1 text-slate-400 hover:text-white hover:bg-slate-800 transition"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Body */}
@@ -344,43 +393,63 @@ export function NodeInspectorDrawer() {
           <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
             <span className="inline-flex items-center gap-1">
               <Box className="h-3 w-3 text-cyan-400" />
-              Bound GPU Pods ({placementsList.length})
+              Pods on this Node ({nodePods.length})
             </span>
             <span>Total Host Pods: {node.podCount}</span>
           </div>
 
-          {placementsList.length === 0 ? (
+          {nodePods.length === 0 ? (
             <div className="text-[11px] text-slate-500 py-1">
-              No GPU-bound pods currently placed on this node.
+              No pods currently placed on this node.
             </div>
           ) : (
             <div className="space-y-1.5">
-              {placementsList.map((p) => (
+              {nodePods.map((p) => (
                 <div
-                  key={p.podName}
+                  key={p.name}
+                  data-testid={`node-pod-${p.name}`}
                   className="rounded border border-slate-800 bg-panel-900 px-2.5 py-2 flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0">
                     <div className="font-semibold text-slate-200 truncate text-[11px]">
-                      {p.podName}
+                      {p.name}
                     </div>
                     <div className="text-[10px] text-slate-400 truncate">
                       {p.workloadType ?? "workload"} · {p.utilProfile ?? "standard"} ·{" "}
-                      {p.slots.length} slot(s)
+                      {p.slotCount > 0 ? `${p.slotCount} GPU slot(s)` : "CPU only"}
                     </div>
                   </div>
-                  {p.workloadId && (
+                  <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
-                      onClick={() =>
-                        clusterStore.updateFilters({ search: p.workloadId ?? "" })
-                      }
-                      className="shrink-0 rounded border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 px-2 py-0.5 text-[10px] text-cyan-200 transition"
-                      title="Filter Node Grid to all hosts running this workload"
+                      onClick={() => clusterStore.openYaml({ kind: "pod", name: p.name })}
+                      className="rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-200 transition"
                     >
-                      Filter Peers
+                      {"{ }"} YAML
                     </button>
-                  )}
+                    {p.workloadId && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => clusterStore.focusWorkload(p.workloadId ?? "")}
+                          className="rounded border border-violet-500/40 bg-violet-500/10 hover:bg-violet-500/20 px-1.5 py-0.5 text-[10px] text-violet-200 transition"
+                          title="Open this workload in the Workloads view"
+                        >
+                          View in Workloads
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            clusterStore.updateFilters({ search: p.workloadId ?? "" })
+                          }
+                          className="rounded border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 px-1.5 py-0.5 text-[10px] text-cyan-200 transition"
+                          title="Filter Node Grid to all hosts running this workload"
+                        >
+                          Filter Peers
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

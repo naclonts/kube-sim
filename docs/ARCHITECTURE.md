@@ -165,6 +165,7 @@ metadata:
 - `GET /api/snapshot` -> `ClusterSnapshot` (enable FastAPI `GZipMiddleware(minimum_size=1000)`)
 - `GET /api/scenarios` -> `ScenariosResponse`
 - `POST /api/scenarios/{preset_id}/apply` -> Validates `preset_id in {"default-500", "fragmented-hotspot", "stress-2500", "stress-5000"}`, spawns `<repo-root>/scripts/seed.sh --preset <preset_id>` asynchronously if not already seeding, broadcasts `seeding_status` on WebSocket, and triggers a fresh `snapshot` broadcast when complete.
+- `GET /api/yaml/node/{node_name}`, `GET /api/yaml/pod/{pod_name}`, `GET /api/yaml/workload/{workload_id}` (all take `?include_managed_fields=false`) -> `YamlManifestResponse { kind: "Node"|"Pod"|"Workload", name, namespace|null, yaml, highlights[] }`. Node/Pod return the raw K8s manifest (`managedFields` stripped by default). Workload returns multi-doc YAML: a synthesized `kube-sim.io/v1alpha1 Workload` doc (replicas, gangScheduling, template, status) followed by every constituent Pod. `highlights` lists present sections (`spec.taints`, `spec.tolerations`, `spec.affinity`, `status.allocatable`, ...) so the UI can offer jump links. `WorkloadItem.pods` is uncapped (every pod of the workload). 404 on unknown IDs.
 - `GET /api/diagnose/{workload_id}` -> `WorkloadDiagnosis` (evaluates every node in the cluster against one representative pod of `workload_id` + gang/rack requirements so UI Click-to-Highlight X-Ray renders exact per-node rejection codes across all 500–5,000 nodes).
 
 ### 4.3 WebSocket Protocol (`WS /ws/stream`)
