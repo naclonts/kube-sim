@@ -1,3 +1,21 @@
+This is a tool to simulate and visualize scheduling in large-scale Kubernetes clusters.
+
+Start:
+
+```sh
+make run
+```
+
+Stop:
+
+```sh
+make stop
+```
+
+---
+
+> AI-generated content below.
+
 # `kube-sim` — High-Scale Kubernetes GPU Cluster Simulator & Pathology Visualizer
 
 `kube-sim` pairs a **real Kubernetes control plane** (`kube-apiserver`, `kube-scheduler`, `kube-controller-manager`) powered by **KWOK (`--runtime=binary`)** with a **1 Hz vectorized utilization simulator** and a **500–5,000 node Web Visualizer** to expose real-world AI/GPU cluster scheduling pathologies:
