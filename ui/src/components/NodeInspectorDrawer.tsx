@@ -27,6 +27,7 @@ export function NodeInspectorDrawer() {
   // Subscribe to tickVersion for live 1Hz telemetry inside open inspector
   useClusterStore((s) => s.tickVersion);
   const diagnosisByNode = useClusterStore((s) => s.diagnosisByNode);
+  const selectedWorkloadId = useClusterStore((s) => s.selectedWorkloadId);
   const workloads = useClusterStore((s) => s.workloads);
   const connectionState = useClusterStore((s) => s.connectionState);
   const scenarioBusy = useClusterStore((s) => s.scenarioBusy);
@@ -201,14 +202,17 @@ export function NodeInspectorDrawer() {
               "border-slate-700 bg-slate-800"
             }`}
           >
-            <div className="flex items-center justify-between font-bold">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-bold">
               <span className="inline-flex items-center gap-1.5">
-                <Crosshair className="h-3.5 w-3.5" />
-                X-Ray: {NODE_FIT_META[xrayEval.code]?.label}
+                <Crosshair className="h-3.5 w-3.5 shrink-0" />
+                X-Ray: {NODE_FIT_META[xrayEval.code]?.label ?? xrayEval.code}
               </span>
-              <span>{xrayEval.fit ? "FITS WORKLOAD" : "REJECTED"}</span>
+              <span className="shrink-0">{xrayEval.fit ? "FITS WORKLOAD" : "REJECTED"}</span>
             </div>
             <p className="mt-1 text-[11px] opacity-95">{xrayEval.detail}</p>
+            {selectedWorkloadId && (
+              <p className="mt-1 break-all text-[11px] opacity-80">Workload {selectedWorkloadId}</p>
+            )}
           </div>
         )}
 

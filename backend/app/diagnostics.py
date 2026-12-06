@@ -41,16 +41,16 @@ def _short_sku(gpu_product: str) -> str:
     return gpu_product
 
 
-def _pod_tolerates_taints(
+def _first_untolerated_taint(
     tolerations: list[dict[str, Any]],
     taints: list[dict[str, str]],
-) -> bool:
-    if not taints:
-        return True
+) -> dict[str, str] | None:
     for taint in taints:
         t_key = taint.get("key", "")
         t_val = taint.get("value", "")
         t_eff = taint.get("effect", "")
+        if t_eff == "PreferNoSchedule":
+            continue
         matched = False
         for tol in tolerations:
             tol_op = str(tol.get("operator") or "Equal")
@@ -66,8 +66,8 @@ def _pod_tolerates_taints(
                 matched = True
                 break
         if not matched:
-            return False
-    return True
+            return taint
+    return None
 
 
 @dataclass(slots=True)
@@ -223,13 +223,14 @@ def _evaluate_single_node_for_pod(
             f"In {entry.rack} (requires {rep_pod.required_rack})",
             0,
         )
-    if entry.taints and not _pod_tolerates_taints(rep_pod.tolerations, entry.taints):
-        return (
-            False,
-            "TOPOLOGY_MISMATCH",
-            f"Untolerated node taint ({entry.taints[0].get('key', 'taint')})",
-            0,
-        )
+    taint = _first_untolerated_taint(rep_pod.tolerations, entry.taints)
+    if taint is not None:
+        name = taint.get("key", "taint")
+        if value := taint.get("value"):
+            name += f"={value}"
+        if effect := taint.get("effect"):
+            name += f":{effect}"
+        return (False, "UNTOLERATED_TAINT", f"Untolerated node taint ({name})", 0)
 
     # 5. GPU mode & free GPU slot checks
     gpu_pods_packable = 999999
@@ -510,6 +511,12 @@ def _determine_failure_category(
     res_name = rep_pod.gpu_resource_name
     gpu_req = rep_pod.gpu_request
 
+    if fit_count == 0 and rejected_by_code.get("UNTOLERATED_TAINT") and any(
+        entry.taints and _evaluate_single_node_for_pod(replace(entry, taints=[]), rep_pod)[0]
+        for entry in diag_index.entries
+    ):
+        return "UNTOLERATED_TAINT"
+
     # 1. MIG profile mismatch: requests nvidia.com/mig-* and 0 matching slices free
     if res_name.startswith("nvidia.com/mig-"):
         free_matching = _matching_cluster_free_gpu_units(rep_pod, diag_index)
@@ -634,6 +641,9 @@ def _build_diagnosis_headline(
             f"Topology Affinity Mismatch: cluster has {free_units} free matching GPUs globally, "
             "but rack/spine co-location constraints cannot be satisfied in a single topology domain."
         )
+
+    if failure_cat == "UNTOLERATED_TAINT":
+        return "Node taints block placement on otherwise eligible nodes."
 
     return (
         f"Insufficient Capacity: needs {max(1, workload.unschedulablePods) * rep_pod.gpu_request} "

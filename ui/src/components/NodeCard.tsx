@@ -242,12 +242,12 @@ export function NodeCard({
               "bg-slate-800 text-slate-300 border-slate-700"
             }`}
           >
-            <div className="flex items-center justify-between gap-1 font-semibold">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-semibold">
               <span className="inline-flex items-center gap-1">
-                <Crosshair className="h-2.5 w-2.5" />
+                <Crosshair className="h-2.5 w-2.5 shrink-0" />
                 {NODE_FIT_META[xrayEvaluation.code]?.label ?? xrayEvaluation.code}
               </span>
-              <span>{xrayEvaluation.fit ? "ELIGIBLE" : "REJECTED"}</span>
+              <span className="shrink-0">{xrayEvaluation.fit ? "ELIGIBLE" : "REJECTED"}</span>
             </div>
             <div className="mt-0.5 text-[9.5px] opacity-90 leading-tight">
               {xrayEvaluation.detail}

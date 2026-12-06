@@ -198,6 +198,7 @@ export type FailureCategory =
   | "STRANDED_BY_RAM"
   | "MIG_PROFILE_MISMATCH"
   | "TOPOLOGY_RACK_MISMATCH"
+  | "UNTOLERATED_TAINT"
   | "INSUFFICIENT_TOTAL_GPU"
   | "GANG_QUORUM_WAIT"
   | "SCHEDULER_QUEUE";
@@ -211,7 +212,8 @@ export type NodeFitCode =
   | "NVLINK_DOMAIN_SPLIT"
   | "STRANDED_BY_CPU"
   | "STRANDED_BY_RAM"
-  | "TOPOLOGY_MISMATCH";
+  | "TOPOLOGY_MISMATCH"
+  | "UNTOLERATED_TAINT";
 
 export interface GpuLine {
   lineId: string;              // e.g. "gpu-0", "gpu-0/mig-0", "gpu-1/slice-2"

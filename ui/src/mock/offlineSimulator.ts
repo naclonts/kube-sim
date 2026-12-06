@@ -1289,13 +1289,16 @@ export function evaluateOfflineWorkloadDiagnosis(
   const wantsMig = workload.gpuResourceName.startsWith("nvidia.com/mig-");
   const migProf = wantsMig ? workload.gpuResourceName.replace("nvidia.com/mig-", "") : "";
   const wantsShared = workload.gpuResourceName === "nvidia.com/gpu.shared";
+  const wantsGpu = workload.perPodGpuRequest > 0;
 
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
     let code: NodeFitCode = "FIT";
-    let detail = "Node satisfies GPU, NVLink, CPU, and RAM requirements.";
+    let detail = wantsGpu
+      ? "Node satisfies GPU, NVLink, CPU, and RAM requirements."
+      : "Node satisfies CPU and RAM requirements.";
 
-    if (n.gpuMode === "none" || n.physicalGpuCount === 0) {
+    if (wantsGpu && (n.gpuMode === "none" || n.physicalGpuCount === 0)) {
       code = "CPU_ONLY_NODE";
       detail = "CPU-only host (no physical GPUs).";
     } else if (workload.targetGpuSku && n.gpuProduct !== workload.targetGpuSku) {
@@ -1304,10 +1307,13 @@ export function evaluateOfflineWorkloadDiagnosis(
     } else if (workload.requiredSpine && n.spine !== workload.requiredSpine) {
       code = "TOPOLOGY_MISMATCH";
       detail = `In ${n.spine}, affinity requires ${workload.requiredSpine}.`;
+    } else if (!wantsGpu && n.physicalGpuCount > 0) {
+      code = "UNTOLERATED_TAINT";
+      detail = "Untolerated node taint (nvidia.com/gpu=present:NoSchedule)";
     } else if (wantsMig && n.gpuMode !== "mig") {
       code = "MIG_MODE_MISMATCH";
       detail = `Node is in '${n.gpuMode}' mode; requires MIG slice ${migProf}.`;
-    } else if (!wantsMig && !wantsShared && n.gpuMode !== "whole") {
+    } else if (wantsGpu && !wantsMig && !wantsShared && n.gpuMode !== "whole") {
       code = "MIG_MODE_MISMATCH";
       detail = `Node partitioned as '${n.gpuMode}'; workload requests whole GPUs.`;
     } else {
@@ -1349,10 +1355,13 @@ export function evaluateOfflineWorkloadDiagnosis(
         const freeRam = n.ramCapacityMiB - n.ramAllocatedMiB;
         if (freeCpu < workload.perPodCpuCores) {
           code = "STRANDED_BY_CPU";
-          detail = `${matchingFree} free GPUs stranded: only ${freeCpu}c free vCPU (pod needs ${workload.perPodCpuCores}c).`;
+          detail = wantsGpu
+            ? `${matchingFree} free GPUs stranded: only ${freeCpu}c free vCPU (pod needs ${workload.perPodCpuCores}c).`
+            : `Only ${freeCpu}c free vCPU (pod needs ${workload.perPodCpuCores}c).`;
         } else if (freeRam < workload.perPodRamMiB) {
           code = "STRANDED_BY_RAM";
-          detail = `${matchingFree} free GPUs stranded: only ${Math.round(freeRam / 1024)}Gi free RAM (pod needs ${Math.round(workload.perPodRamMiB / 1024)}Gi).`;
+          const capacity = `${Math.round(freeRam / 1024)}Gi free RAM (pod needs ${Math.round(workload.perPodRamMiB / 1024)}Gi).`;
+          detail = wantsGpu ? `${matchingFree} free GPUs stranded: only ${capacity}` : `Only ${capacity}`;
         }
       }
     }
@@ -1382,6 +1391,7 @@ export function evaluateOfflineWorkloadDiagnosis(
     STRANDED_BY_RAM: `GPU slots are free on matching hosts, but host RAM exhaustion blocks scheduling.`,
     MIG_PROFILE_MISMATCH: `Zero free ${migProf || "MIG"} slices available despite free slices in other MIG profiles.`,
     TOPOLOGY_RACK_MISMATCH: `Single-rack / spine affinity (${workload.requiredSpine ?? "rack-locked"}) cannot co-locate all ${workload.totalPods} replicas.`,
+    UNTOLERATED_TAINT: "Node taints block placement on otherwise eligible nodes.",
     INSUFFICIENT_TOTAL_GPU: `Cluster-wide free capacity on target SKU is below total request.`,
     GANG_QUORUM_WAIT: `The PodGroup is waiting for its full gang (${fitNodeCount}/${workload.totalPods} candidate hosts currently fit).`,
     SCHEDULER_QUEUE: `Queued for scheduler evaluation (${fitNodeCount} candidate hosts fit).`,

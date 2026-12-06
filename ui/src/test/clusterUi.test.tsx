@@ -4,6 +4,8 @@ import { KpiRibbon } from "../components/KpiRibbon";
 import { NodeCard } from "../components/NodeCard";
 import { WorkloadsPanel } from "../components/WorkloadsPanel";
 import {
+  createOfflineNode,
+  evaluateOfflineWorkloadDiagnosis,
   generateOfflineSnapshot,
   stepOfflineTick,
 } from "../mock/offlineSimulator";
@@ -172,6 +174,30 @@ describe("kube-sim High-Scale Cluster Store & UI Components", () => {
 
     fireEvent.click(screen.getByTestId("node-card-kwok-l40s-0042"));
     expect(onSelect).toHaveBeenCalledWith("kwok-l40s-0042");
+  });
+
+  it("labels a GPU taint rejection in offline X-Ray for a CPU workload", () => {
+    const cpu = createOfflineNode("cpu-worker", "cpu-standard");
+    const gpu = createOfflineNode("gpu-worker", "h100-whole");
+    const workload = {
+      ...generateOfflineSnapshot("default-500").workloads[0],
+      gpuResourceName: "none",
+      perPodGpuRequest: 0,
+      perPodCpuCores: 2,
+      perPodRamMiB: 4096,
+      targetGpuSku: null,
+      requiredSpine: null,
+    };
+    const diagnosis = evaluateOfflineWorkloadDiagnosis([cpu, gpu], workload);
+    const [cpuEval, gpuEval] = diagnosis.nodeEvaluations;
+    expect(cpuEval.fit).toBe(true);
+    expect(gpuEval.code).toBe("UNTOLERATED_TAINT");
+    expect(diagnosis.rejectedByCode).toEqual({ UNTOLERATED_TAINT: 1 });
+
+    render(<NodeCard node={gpu} isInspected={false} xrayEvaluation={gpuEval} onSelect={vi.fn()} />);
+    expect(screen.getByText("Untolerated Taint")).toBeInTheDocument();
+    expect(screen.getByText("REJECTED")).toBeInTheDocument();
+    expect(screen.getByText(/nvidia.com\/gpu=present:NoSchedule/)).toBeInTheDocument();
   });
 
   it("renders KPI Ribbon & activates X-Ray mode when clicking an Unschedulable workload", () => {

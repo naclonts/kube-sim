@@ -4,12 +4,40 @@ from __future__ import annotations
 
 import pytest
 
-from app.demo_generator import _make_raw_node, _make_raw_pod, generate_synthetic_cluster
+from app.demo_generator import _make_raw_node, _make_raw_pod, generate_synthetic_cluster, make_scenario_node
 from app.diagnostics import ClusterDiagnosticIndex
 from app.k8s_parser import parse_k8s_node, parse_k8s_pod
 from app.metrics import compute_node_fgd_fragmented_gpus
 from app.slot_mapper import build_node_snapshot
 from app.state_manager import ClusterStateManager
+
+
+def test_xray_reports_the_actual_blocking_taint_separately_from_topology() -> None:
+    tainted = make_scenario_node("gpu-tainted", "h100-whole")
+    tainted["spec"]["taints"].extend([
+        {"key": "preferred", "effect": "PreferNoSchedule"},
+        {"key": "dedicated", "value": "training", "effect": "NoSchedule"},
+    ])
+    other_spine = make_scenario_node("wrong-spine", "cpu-standard")
+    other_spine["metadata"]["labels"]["kube-sim.io/spine"] = "spine-01"
+    pod = _make_raw_pod(
+        name="pending-pod", workload_id="test-workload", workload_type="cpu-preprocess",
+        priority_class="normal", util_profile="cpu-etl", cpu_req="2", mem_req="4Gi",
+        node_selector={"kube-sim.io/spine": "spine-00"},
+        unschedulable_msg="Unschedulable",
+    )
+    pod["spec"]["tolerations"] = [
+        {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
+    ]
+
+    manager = ClusterStateManager(enable_background_loops=False)
+    manager.load_raw_cluster_state({"gpu-tainted": tainted, "wrong-spine": other_spine}, {"pending-pod": pod})
+    diagnosis = manager.diagnose("test-workload")
+    by_node = {evaluation.nodeName: evaluation for evaluation in diagnosis.nodeEvaluations}
+    assert by_node["gpu-tainted"].code == "UNTOLERATED_TAINT"
+    assert by_node["gpu-tainted"].detail == "Untolerated node taint (dedicated=training:NoSchedule)"
+    assert by_node["wrong-spine"].code == "TOPOLOGY_MISMATCH"
+    assert diagnosis.failureCategory == "UNTOLERATED_TAINT"
 
 
 def test_fgd_fragmentation_empty_vs_scattered_vs_nvlink_split_vs_stranded() -> None:

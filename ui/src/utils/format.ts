@@ -169,6 +169,13 @@ export const FAILURE_CATEGORY_META: Record<FailureCategory, FailureMeta> = {
     barColor: "bg-yellow-400",
     hex: "#facc15",
   },
+  UNTOLERATED_TAINT: {
+    label: "Untolerated Node Taint",
+    shortLabel: "Untolerated Taint",
+    badgeClass: "bg-teal-500/15 text-teal-200 border-teal-500/35",
+    barColor: "bg-teal-400",
+    hex: "#2dd4bf",
+  },
   INSUFFICIENT_TOTAL_GPU: {
     label: "Insufficient Cluster GPU",
     shortLabel: "Capacity Exhausted",
@@ -309,6 +316,12 @@ export const NODE_FIT_META: Record<NodeFitCode, FitCodeMeta> = {
     label: "Spine / Rack Mismatch",
     hex: "#eab308",
     badgeClass: "bg-yellow-500/20 text-yellow-200 border-yellow-400/40",
+    isNearMiss: true,
+  },
+  UNTOLERATED_TAINT: {
+    label: "Untolerated Taint",
+    hex: "#2dd4bf",
+    badgeClass: "bg-teal-500/20 text-teal-200 border-teal-400/40",
     isNearMiss: true,
   },
   WRONG_GPU_SKU: {

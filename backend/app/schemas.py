@@ -20,6 +20,7 @@ FailureCategory = Literal[
     "STRANDED_BY_RAM",
     "MIG_PROFILE_MISMATCH",
     "TOPOLOGY_RACK_MISMATCH",
+    "UNTOLERATED_TAINT",
     "INSUFFICIENT_TOTAL_GPU",
     "GANG_QUORUM_WAIT",
     "SCHEDULER_QUEUE",
@@ -37,6 +38,7 @@ NodeFitCode = Literal[
     "STRANDED_BY_CPU",
     "STRANDED_BY_RAM",
     "TOPOLOGY_MISMATCH",
+    "UNTOLERATED_TAINT",
 ]
 
 # Compact 1 Hz WebSocket Tick Tuple:
