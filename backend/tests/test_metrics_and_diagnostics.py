@@ -220,7 +220,16 @@ def test_all_failure_categories_and_xray_node_codes() -> None:
     )
 
     mgr = ClusterStateManager(enable_background_loops=False)
-    snap = mgr.load_raw_cluster_state(nodes, pods, cluster_connected=True)
+    gang_workload = "wl-gang-llama405b-00"
+    snap = mgr.load_raw_cluster_state(nodes, pods, cluster_connected=True, scheduling_resources={
+        "podgroups": [{
+            "metadata": {"name": "gang-llama405b-00",
+                         "labels": {"kube-sim.io/workload-id": gang_workload}},
+            "spec": {"schedulingPolicy": {"gang": {"minCount": 4}}},
+            "status": {"conditions": [{"type": "PodGroupScheduled", "status": "False",
+                                        "reason": "Unschedulable"}]},
+        }],
+    })
 
     wl_by_id = {w.workloadId: w for w in snap.workloads}
     assert wl_by_id["wl-unsched-frag-h100"].failureCategory == "FRAGMENTED_GPU"

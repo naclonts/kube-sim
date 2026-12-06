@@ -26,6 +26,8 @@ describe("kube-sim High-Scale Cluster Store & UI Components", () => {
       timestampMs: Date.now(),
       clusterConnected: true,
       activePreset: "stress-5000",
+      activeStrategy: snap.activeStrategy,
+      scoringProfile: snap.scoringProfile,
       seedingInProgress: false,
       metrics: snap.metrics,
       nodeUtils: tuples,

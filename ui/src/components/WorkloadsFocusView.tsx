@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { clusterStore, useClusterStore } from "../store/clusterStore";
 import type { FailureCategory, NodeSnapshot, WorkloadItem } from "../types/cluster";
 import { FAILURE_CATEGORY_META, formatGiB, shortSkuLabel } from "../utils/format";
+import { EvictWorkloadButton, KueueQuotaStrip, WorkloadSchedulingBadges } from "./WorkloadScheduling";
+import { AddWorkload } from "./AddWorkload";
 
 type PhaseTab = "All" | "Unschedulable" | "Pending" | "Running";
 type SortKey = "urgency" | "gpus" | "gap" | "util" | "newest" | "oldest";
@@ -26,9 +28,6 @@ function totalGpus(w: WorkloadItem): number {
 }
 
 function replicaText(w: WorkloadItem): string {
-  if (w.phase === "Pending" && w.runningPods === 0 && w.isGang) {
-    return `0 / ${w.totalPods} gang gated`;
-  }
   const parts = [`${w.runningPods} / ${w.totalPods} running`];
   if (w.pendingPods > 0) parts.push(`${w.pendingPods} pending`);
   if (w.unschedulablePods > 0) parts.push(`${w.unschedulablePods} unschedulable`);
@@ -170,6 +169,7 @@ export function WorkloadsFocusView() {
   return (
     <section aria-label="Workloads Focus View" className="flex-1 min-w-0 min-h-0 flex flex-col">
       <div className="shrink-0 space-y-2 border-b border-slate-800/90 bg-panel-900/95 px-4 py-2.5">
+        <KueueQuotaStrip />
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex gap-1 rounded-lg border border-slate-800 bg-panel-950 p-0.5 font-mono text-[11px]">
             {(["All", "Unschedulable", "Pending", "Running"] as PhaseTab[]).map((t) => (
@@ -202,6 +202,7 @@ export function WorkloadsFocusView() {
             <option value="newest">Sort: Newest</option>
             <option value="oldest">Sort: Oldest</option>
           </select>
+          <AddWorkload />
         </div>
         {categoryCounts.length > 0 && (
           <div className="flex flex-wrap gap-1 font-mono text-[10px]">
@@ -260,6 +261,7 @@ function WorkloadRow({ w, live, open, focused, onToggle }: { w: WorkloadItem; li
         <span className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-300">{w.workloadType}</span>
         <span className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-300">{w.priorityClass}</span>
         <span className="text-[10px] text-slate-500">{w.utilProfile}</span>
+        <WorkloadSchedulingBadges workload={w} />
         {w.isGang && <span className="rounded border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-200">gang{w.gangId ? ` ${w.gangId}` : ""}</span>}
         <div className="ml-auto flex items-center gap-1.5">
           <button type="button" onClick={() => { void clusterStore.selectWorkloadForXRay(w.workloadId); clusterStore.setActiveView("nodes"); }} className="inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-500/10 px-2 py-1 text-[10px] text-violet-200 hover:bg-violet-500/20">
@@ -268,6 +270,7 @@ function WorkloadRow({ w, live, open, focused, onToggle }: { w: WorkloadItem; li
           <button type="button" onClick={() => clusterStore.openYaml({ kind: "workload", name: w.workloadId })} className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200 hover:bg-amber-500/20">
             <FileCode2 className="h-3 w-3" /> {"{ }"} YAML
           </button>
+          <EvictWorkloadButton workload={w} />
         </div>
       </div>
 

@@ -16,12 +16,18 @@ _HIGHLIGHT_PATHS = [
     "spec.template",
     "spec.taints",
     "spec.schedulingGates",
+    "spec.schedulingGroup",
+    "spec.template.spec.schedulingGroup",
+    "spec.schedulingPolicy",
+    "spec.podGroupTemplates",
+    "spec.podSets",
     "spec.nodeSelector",
     "spec.affinity",
     "spec.tolerations",
     "spec.containers",
     "status.allocatable",
     "status.conditions",
+    "status.admission",
 ]
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -11,7 +12,9 @@ from fastapi import HTTPException
 
 from app.config import WORKLOAD_NAMESPACE
 from app.k8s_client import AsyncK8sClient
+from app.k8s_parser import parse_cpu_cores, parse_memory_mib
 from app.scenario_files import is_simulator_node, is_simulator_pod
+from app.scheduling import QUEUE_LABEL, RESOURCES, object_labels, object_meta, resource_store
 
 NODE_PATH = "/api/v1/nodes"
 NAMESPACE_PATH = f"/api/v1/namespaces/{WORKLOAD_NAMESPACE}"
@@ -115,15 +118,98 @@ async def create_pod(
 
 
 async def delete_resource(
-    client: AsyncK8sClient, collection_path: str, resource: dict[str, Any]
+    client: AsyncK8sClient, collection_path: str, resource: dict[str, Any],
+    *, propagation_policy: str | None = None,
 ) -> None:
     meta = resource["metadata"]
     body: dict[str, Any] = {"gracePeriodSeconds": 0}
     if meta.get("uid"):
         body["preconditions"] = {"uid": meta["uid"]}
+    if propagation_policy:
+        body["propagationPolicy"] = propagation_policy
     await client.request(
         "DELETE", f"{collection_path}/{meta['name']}", body=body, allow_not_found=True
     )
+
+
+def _quota_units(resource: str, quantity: Any) -> int:
+    if resource == "cpu":
+        return round(1000 * parse_cpu_cores(quantity))
+    if resource == "memory":
+        return round(1024**2 * parse_memory_mib(quantity))
+    return round(parse_cpu_cores(quantity))
+
+
+def _pool_quotas(
+    nodes: list[dict[str, Any]], pods: list[dict[str, Any]]
+) -> dict[str, dict[str, int]]:
+    pools_by_node = {}
+    totals: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for node in nodes:
+        if not is_simulator_node(node) or object_meta(node).get("deletionTimestamp"):
+            continue
+        pool = object_labels(node).get("kube-sim.io/node-pool")
+        if not pool:
+            continue
+        pools_by_node[object_meta(node)["name"]] = pool
+        status = node.get("status") or {}
+        for resource, quantity in (status.get("allocatable") or status.get("capacity") or {}).items():
+            if resource in {"cpu", "memory"} or resource.startswith("nvidia.com/"):
+                totals[pool][resource] += _quota_units(resource, quantity)
+
+    for pod in pods:
+        spec = pod.get("spec") or {}
+        pool = pools_by_node.get(spec.get("nodeName"))
+        if not pool or object_labels(pod).get(QUEUE_LABEL) or object_meta(pod).get("deletionTimestamp"):
+            continue
+        if (pod.get("status") or {}).get("phase") in {"Failed", "Succeeded"}:
+            continue
+        for container in spec.get("containers") or []:
+            resources = container.get("resources") or {}
+            requests = {**(resources.get("limits") or {}), **(resources.get("requests") or {})}
+            for resource, quantity in requests.items():
+                if resource in totals[pool]:
+                    totals[pool][resource] -= _quota_units(resource, quantity)
+    return totals
+
+
+async def sync_queue_quotas(
+    client: AsyncK8sClient, nodes: list[dict[str, Any]], pods: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Recompute seed-owned quotas using the seeder's 60/30/remainder split."""
+    path, version, kind = RESOURCES["queues"]
+    response = await client.request("GET", path, allow_not_found=True)
+    queues = (response or {}).get("items") or []
+    totals = _pool_quotas(nodes, pods)
+    updated = []
+    for queue in queues:
+        name = object_meta(queue)["name"]
+        spec = queue.get("spec") or {}
+        if name not in {"cq-training", "cq-inference", "cq-opportunistic"} or spec.get("cohortName") != "gpu-fleet":
+            continue
+        groups = spec.get("resourceGroups") or []
+        changed = False
+        for group in groups:
+            for flavor in group.get("flavors") or []:
+                pool = flavor["name"].removeprefix("rf-")
+                for resource in flavor.get("resources") or []:
+                    key = resource["name"]
+                    total = max(0, totals.get(pool, {}).get(key, 0))
+                    training, inference = total * 60 // 100, total * 30 // 100
+                    quota = {"cq-training": training, "cq-inference": inference,
+                             "cq-opportunistic": total - training - inference}[name]
+                    quantity = str(quota) if key != "cpu" else f"{quota}m"
+                    if _quota_units(key, resource.get("nominalQuota", 0)) != quota:
+                        resource["nominalQuota"] = quantity
+                        changed = True
+        if changed:
+            queue = await client.request(
+                "PATCH", f"{path}/{name}", body={"spec": {"resourceGroups": groups}},
+                merge_patch=True, allow_not_found=True,
+            )
+        if queue is not None:
+            updated.append(queue)
+    return resource_store(updated, api_version=version, kind=kind)
 
 
 async def read_cluster(

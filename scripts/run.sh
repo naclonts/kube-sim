@@ -4,11 +4,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export KWOK_WORKDIR="${REPO_ROOT}/.kwok"
 export PATH="${REPO_ROOT}/bin:${PATH}"
-export KUBECONFIG="${KUBECONFIG:-${REPO_ROOT}/.kwok/clusters/kube-sim/kubeconfig}"
+export KUBECONFIG="${KUBECONFIG:-${REPO_ROOT}/.kwok/clusters/kube-sim/kubeconfig.yaml}"
 export UV_CACHE_DIR="${REPO_ROOT}/.cache/uv"
 export npm_config_cache="${REPO_ROOT}/.cache/npm"
 
 PRESET="${PRESET:-default-500}"
+STRATEGY="${STRATEGY:-kueue}"
+SCORING="${SCORING:-spread}"
 RESEED="${RESEED:-0}"
 KEEP_CLUSTER="${KEEP_CLUSTER:-0}"
 
@@ -81,8 +83,8 @@ NODE_COUNT="$(kubectl --kubeconfig "${KUBECONFIG}" get nodes --no-headers 2>/dev
 ACTIVE_PRESET="$(kubectl --kubeconfig "${KUBECONFIG}" get ns kube-sim-workloads -o jsonpath='{.metadata.annotations.kube-sim\.io/active-preset}' 2>/dev/null || true)"
 SEEDED_AT="$(kubectl --kubeconfig "${KUBECONFIG}" get ns kube-sim-workloads -o jsonpath='{.metadata.annotations.kube-sim\.io/seeded-at}' 2>/dev/null || true)"
 if [[ "${RESEED}" == "1" || ( "${NODE_COUNT}" -eq 0 && -z "${ACTIVE_PRESET}${SEEDED_AT}" ) ]]; then
-  echo "[run] Seeding scenario preset '${PRESET}'..."
-  "${REPO_ROOT}/scripts/seed.sh" --preset "${PRESET}"
+  echo "[run] Seeding '${PRESET}' with strategy=${STRATEGY} and scoring=${SCORING}..."
+  "${REPO_ROOT}/scripts/seed.sh" --preset "${PRESET}" --strategy "${STRATEGY}" --scoring "${SCORING}"
   NODE_COUNT="$(kubectl --kubeconfig "${KUBECONFIG}" get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 else
   echo "[run] Reusing existing cluster (${NODE_COUNT} nodes, preset=${ACTIVE_PRESET:-custom}; pass RESEED=1 to reseed)."

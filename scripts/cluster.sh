@@ -65,6 +65,15 @@ description: "Critical frontier pretraining and production inference workloads"
 apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass
 metadata:
+  name: kube-sim-critical-nonpreempting
+value: 1000
+globalDefault: false
+preemptionPolicy: Never
+description: "Critical comparison workload that waits for explicit capacity changes"
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
   name: kube-sim-high
 value: 500
 globalDefault: false

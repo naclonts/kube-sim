@@ -4,6 +4,7 @@ import {
   buildWsStreamUrl,
   createNode,
   deleteNode,
+  deleteWorkload,
   exportScenario,
   fetchScenarios,
   fetchSnapshot,
@@ -13,10 +14,15 @@ import {
 import {
   computeClusterMetricsFromNodes,
   createOfflineNode,
+  describeOfflineWorkload,
+  evictOfflineWorkload,
   evaluateOfflineWorkloadDiagnosis,
   generateOfflineSnapshot,
   OFFLINE_PRESETS,
+  OFFLINE_STRATEGIES,
+  reconcileOfflineGangs,
   stepOfflineTick,
+  summarizeOfflineQueues,
 } from "../mock/offlineSimulator";
 import type {
   CanvasColorMode,
@@ -28,13 +34,15 @@ import type {
   NodeFitEvaluation,
   NodeSnapshot,
   NodeType,
-  NodeUtilTuple,
+  ScenarioApplyRequest,
   ScenarioPresetInfo,
   ServerWsMessage,
+  TickWsMessage,
   WorkloadDiagnosis,
   YamlTarget,
 } from "../types/cluster";
 import { downloadScenario, isOfflineScenario, readScenarioFile } from "../utils/scenarioFile";
+import { STRATEGY_META } from "../utils/format";
 
 export type ActiveView = "nodes" | "workloads";
 
@@ -86,6 +94,8 @@ export interface ClusterStoreState {
   timestampMs: number;
   clusterConnected: boolean;
   activePreset: string | null;
+  activeStrategy: ClusterSnapshot["activeStrategy"];
+  scoringProfile: ClusterSnapshot["scoringProfile"];
   seedingInProgress: boolean;
   seedingMessage: string | null;
   scenarioBusy: boolean;
@@ -93,6 +103,8 @@ export interface ClusterStoreState {
   scenarioError: string | null;
 
   presets: ScenarioPresetInfo[];
+  strategies: ClusterSnapshot["strategies"];
+  queues: ClusterSnapshot["queues"];
   metrics: ClusterMetrics;
   nodes: NodeSnapshot[];
   workloads: ClusterSnapshot["workloads"];
@@ -150,6 +162,8 @@ export class ClusterStore {
       timestampMs: Date.now(),
       clusterConnected: false,
       activePreset: null,
+      activeStrategy: "kueue",
+      scoringProfile: "spread",
       seedingInProgress: false,
       seedingMessage: null,
       scenarioBusy: false,
@@ -157,6 +171,8 @@ export class ClusterStore {
       scenarioError: null,
 
       presets: OFFLINE_PRESETS,
+      strategies: OFFLINE_STRATEGIES,
+      queues: [],
       metrics: EMPTY_METRICS,
       nodes: [],
       workloads: [],
@@ -246,9 +262,10 @@ export class ClusterStore {
 
       if (this.state.offlinePreview) return;
 
-      if (scenariosRes.status === "fulfilled" && scenariosRes.value.presets.length > 0) {
+      if (scenariosRes.status === "fulfilled") {
         this.emit({
-          presets: scenariosRes.value.presets,
+          presets: scenariosRes.value.presets.length > 0 ? scenariosRes.value.presets : this.state.presets,
+          strategies: scenariosRes.value.strategies ?? this.state.strategies,
         });
       }
 
@@ -366,7 +383,7 @@ export class ClusterStore {
     try {
       const res = await fetchScenarios();
       if (!this.state.offlinePreview && res.presets.length > 0) {
-        this.emit({ presets: res.presets });
+        this.emit({ presets: res.presets, strategies: res.strategies ?? this.state.strategies });
       }
     } catch {
       // keep existing presets metadata
@@ -377,15 +394,7 @@ export class ClusterStore {
     if (msg.type === "snapshot") {
       this.applySnapshot(msg.snapshot);
     } else if (msg.type === "tick") {
-      this.applyTick({
-        seq: msg.seq,
-        timestampMs: msg.timestampMs,
-        clusterConnected: msg.clusterConnected,
-        activePreset: msg.activePreset,
-        seedingInProgress: msg.seedingInProgress,
-        metrics: msg.metrics,
-        nodeUtils: msg.nodeUtils,
-      });
+      this.applyTick(msg);
     } else if (msg.type === "seeding_status") {
       this.emit({
         seedingInProgress: msg.seedingInProgress,
@@ -422,6 +431,10 @@ export class ClusterStore {
       timestampMs: snapshot.timestampMs,
       clusterConnected: snapshot.clusterConnected,
       activePreset: snapshot.activePreset,
+      activeStrategy: snapshot.activeStrategy ?? this.state.activeStrategy,
+      scoringProfile: snapshot.scoringProfile ?? this.state.scoringProfile,
+      strategies: snapshot.strategies ?? this.state.strategies,
+      queues: snapshot.queues ?? [],
       seedingInProgress: snapshot.seedingInProgress,
       seedingMessage: snapshot.seedingInProgress ? this.state.seedingMessage : null,
       metrics: snapshot.metrics,
@@ -431,6 +444,11 @@ export class ClusterStore {
       tickVersion: this.state.tickVersion + 1,
       inspectedNodeName: inspectedStillExists,
     };
+
+    const workloadExists = (id: string) => snapshot.workloads.some((w) => w.workloadId === id);
+    const { focusedWorkloadId, yamlTarget } = this.state;
+    if (focusedWorkloadId && !workloadExists(focusedWorkloadId)) patch.focusedWorkloadId = null;
+    if (yamlTarget?.kind === "workload" && !workloadExists(yamlTarget.name)) patch.yamlTarget = null;
 
     if (!selectedWlStillExists && this.state.selectedWorkloadId) {
       patch.selectedWorkloadId = null;
@@ -455,15 +473,7 @@ export class ClusterStore {
   }
 
   // O(N) in-place utilization mutation for 1 Hz 5,000-node ticks (< 2ms, zero node object allocations)
-  applyTick(payload: {
-    seq: number;
-    timestampMs: number;
-    clusterConnected: boolean;
-    activePreset: string | null;
-    seedingInProgress: boolean;
-    metrics: ClusterMetrics;
-    nodeUtils: NodeUtilTuple[];
-  }): void {
+  applyTick(payload: Omit<TickWsMessage, "type">): void {
     const nodes = this.state.nodes;
     const idxMap = this.nodeIndexByName;
     const tuples = payload.nodeUtils;
@@ -518,6 +528,8 @@ export class ClusterStore {
       timestampMs: payload.timestampMs,
       clusterConnected: payload.clusterConnected,
       activePreset: payload.activePreset,
+      activeStrategy: payload.activeStrategy ?? this.state.activeStrategy,
+      scoringProfile: payload.scoringProfile ?? this.state.scoringProfile,
       seedingInProgress: payload.seedingInProgress,
       seedingMessage: payload.seedingInProgress ? this.state.seedingMessage : null,
       metrics: payload.metrics,
@@ -560,6 +572,10 @@ export class ClusterStore {
         connectionState: "connecting",
         backendError: null,
         activePreset: null,
+        activeStrategy: "kueue",
+        scoringProfile: "spread",
+        strategies: OFFLINE_STRATEGIES,
+        queues: [],
         scenarioError: null,
         scenarioMessage: null,
         nodes: [],
@@ -641,21 +657,26 @@ export class ClusterStore {
     }
   }
 
-  async switchScenarioPreset(presetId: string): Promise<void> {
+  async switchScenarioPreset(presetId: string, options: ScenarioApplyRequest = {}): Promise<void> {
     await this.runScenarioAction(async () => {
+      const strategy = options.strategy ?? this.state.activeStrategy;
+      const scoringProfile = options.scoringProfile ?? this.state.scoringProfile;
+      const applying = `Applying '${presetId}' with ${STRATEGY_META[strategy].label}…`;
+      this.emit({ scenarioMessage: applying });
       if (this.state.offlinePreview) {
-        const snap = generateOfflineSnapshot(presetId);
+        const snap = generateOfflineSnapshot(presetId, strategy, scoringProfile);
         this.applySnapshot({ ...snap, seq: this.state.seq + 1 });
         this.resetScenarioView();
         return "Scenario applied.";
       }
 
       const snapshotVersion = this.state.snapshotVersion;
-      await applyScenarioPreset(presetId);
-      if (this.state.snapshotVersion === snapshotVersion && !this.state.scenarioMessage) {
+      await applyScenarioPreset(presetId, { strategy, scoringProfile });
+      if (this.state.snapshotVersion === snapshotVersion && this.state.scenarioMessage === applying) {
         this.emit({
           seedingInProgress: true,
-          seedingMessage: `Re-seeding KWOK cluster with preset '${presetId}'...`,
+          seedingMessage: applying,
+          scenarioMessage: null,
         });
       }
       this.resetScenarioView();
@@ -675,13 +696,31 @@ export class ClusterStore {
         nodes.sort((a, b) =>
           a.spine.localeCompare(b.spine) || a.rack.localeCompare(b.rack) || a.name.localeCompare(b.name)
         );
-        this.applyOfflineScenario(nodes, this.state.workloads, null);
+        const scheduled = reconcileOfflineGangs(nodes, this.state.workloads, this.state.scoringProfile);
+        this.applyOfflineScenario(scheduled.nodes, scheduled.workloads, null);
       } else {
         const snapshotVersion = this.state.snapshotVersion;
         this.applyScenarioResponse(await createNode(nodeName, type), snapshotVersion);
       }
       this.inspectNode(nodeName, true);
       return `Added node "${nodeName}".`;
+    });
+  }
+
+  evictWorkload(workloadId: string): Promise<boolean> {
+    return this.runScenarioAction(async () => {
+      const workload = this.state.workloads.find((entry) => entry.workloadId === workloadId);
+      if (!workload) throw new Error(`Workload "${workloadId}" no longer exists.`);
+      if (this.state.offlinePreview) {
+        const nodes = evictOfflineWorkload(this.state.nodes, workload);
+        const workloads = this.state.workloads.filter((entry) => entry !== workload);
+        const scheduled = reconcileOfflineGangs(nodes, workloads, this.state.scoringProfile);
+        this.applyOfflineScenario(scheduled.nodes, scheduled.workloads, this.state.activePreset);
+      } else {
+        const snapshotVersion = this.state.snapshotVersion;
+        this.applyScenarioResponse(await deleteWorkload(workloadId), snapshotVersion);
+      }
+      return `Evicted workload "${workloadId}".`;
     });
   }
 
@@ -725,6 +764,8 @@ export class ClusterStore {
             version: 1,
             mode: "offline",
             activePreset: this.state.activePreset,
+            activeStrategy: this.state.activeStrategy,
+            scoringProfile: this.state.scoringProfile,
             nodes: this.state.nodes,
             workloads: this.state.workloads,
           }
@@ -739,7 +780,17 @@ export class ClusterStore {
       const data = readScenarioFile(await file.text(), this.state.offlinePreview ? "offline" : "live");
       if (this.state.offlinePreview) {
         if (!isOfflineScenario(data)) throw new Error("This file contains invalid Offline Preview scenario data.");
-        this.applyOfflineScenario(data.nodes, data.workloads, data.activePreset);
+        const strategy = data.activeStrategy ?? "kueue";
+        this.applyOfflineScenario(
+          data.nodes,
+          data.workloads.map((workload) => workload.controllerKind && workload.schedulerStrategy
+            && workload.queueName !== undefined && workload.admissionStatus !== undefined
+            ? { ...workload, controllerKind: workload.controllerKind, schedulerStrategy: workload.schedulerStrategy, queueName: workload.queueName, admissionStatus: workload.admissionStatus }
+            : describeOfflineWorkload(workload, strategy)),
+          data.activePreset,
+          strategy,
+          data.scoringProfile ?? "spread"
+        );
       } else {
         const snapshotVersion = this.state.snapshotVersion;
         this.applyScenarioResponse(await importScenario(data), snapshotVersion);
@@ -777,17 +828,23 @@ export class ClusterStore {
   private applyOfflineScenario(
     nodes: ClusterSnapshot["nodes"],
     workloads: ClusterSnapshot["workloads"],
-    activePreset: string | null
+    activePreset: string | null,
+    activeStrategy = this.state.activeStrategy,
+    scoringProfile = this.state.scoringProfile
   ): void {
     this.applySnapshot({
       seq: this.state.seq + 1,
       timestampMs: Date.now(),
       clusterConnected: false,
       activePreset,
+      activeStrategy,
+      scoringProfile,
+      strategies: OFFLINE_STRATEGIES,
       seedingInProgress: false,
       metrics: computeClusterMetricsFromNodes(nodes, workloads),
       nodes,
       workloads,
+      queues: summarizeOfflineQueues(nodes, workloads, activeStrategy),
     });
   }
 

@@ -4,6 +4,25 @@ export type SchedulingStrategyId = "kueue" | "k8s-native" | "raw";
 export type ScoringProfileId = "spread" | "binpack";
 export type ControllerKind = "Pod" | "Job" | "JobSet" | "Deployment";
 
+export const WORKLOAD_GPU_RESOURCES = {
+  "nvidia.com/gpu": "Whole GPUs",
+  "nvidia.com/gpu.shared": "Shared GPU slots",
+  "nvidia.com/mig-1g.10gb": "MIG 1g.10gb",
+  "nvidia.com/mig-2g.20gb": "MIG 2g.20gb",
+  "nvidia.com/mig-3g.40gb": "MIG 3g.40gb",
+  "nvidia.com/mig-7g.80gb": "MIG 7g.80gb",
+} as const;
+
+export interface WorkloadForm {
+  kind: Exclude<ControllerKind, "Pod">;
+  name: string;
+  replicas: number;
+  gpuResource: keyof typeof WORKLOAD_GPU_RESOURCES | null;
+  gpusPerReplica: number;
+}
+
+export type WorkloadCreateRequest = { form: WorkloadForm } | { yaml: string };
+
 export const NODE_TYPES = {
   "cpu-standard": "CPU only",
   "h100-whole": "H100 · 8 GPUs",
@@ -138,10 +157,10 @@ export interface WorkloadItem {
   schedulerMessage: string | null;
 
   // Strategy & Controller Metadata
-  controllerKind?: ControllerKind;
-  schedulerStrategy?: SchedulingStrategyId;
-  queueName?: string | null;
-  admissionStatus?: string | null;
+  controllerKind: ControllerKind;
+  schedulerStrategy: SchedulingStrategyId;
+  queueName: string | null;
+  admissionStatus: string | null;
 
   // Gang / Replica Metadata
   isGang: boolean;
@@ -216,13 +235,14 @@ export interface ClusterSnapshot {
   timestampMs: number;
   clusterConnected: boolean;
   activePreset: string | null;
-  activeStrategy?: SchedulingStrategyId;
-  scoringProfile?: ScoringProfileId;
+  activeStrategy: SchedulingStrategyId;
+  scoringProfile: ScoringProfileId;
+  strategies: SchedulingStrategyInfo[];
   seedingInProgress: boolean;
   metrics: ClusterMetrics;
   nodes: NodeSnapshot[];
   workloads: WorkloadItem[];
-  queues?: QueueSummary[];
+  queues: QueueSummary[];
 }
 
 // [nodeName, cpuUtilPct, ramUtilPct, gpuLineComputePcts[], gpuLineVramPcts[]]
@@ -239,8 +259,8 @@ export interface TickWsMessage {
   timestampMs: number;
   clusterConnected: boolean;
   activePreset: string | null;
-  activeStrategy?: SchedulingStrategyId;
-  scoringProfile?: ScoringProfileId;
+  activeStrategy: SchedulingStrategyId;
+  scoringProfile: ScoringProfileId;
   seedingInProgress: boolean;
   metrics: ClusterMetrics;
   nodeUtils: NodeUtilTuple[];
@@ -270,9 +290,9 @@ export interface ScenarioPresetInfo {
 export interface ScenariosResponse {
   presets: ScenarioPresetInfo[];
   activePreset: string | null;
-  activeStrategy?: SchedulingStrategyId;
-  scoringProfile?: ScoringProfileId;
-  strategies?: SchedulingStrategyInfo[];
+  activeStrategy: SchedulingStrategyId;
+  scoringProfile: ScoringProfileId;
+  strategies: SchedulingStrategyInfo[];
   seedingInProgress: boolean;
   lastSeedError: string | null;
 }

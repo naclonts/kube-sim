@@ -162,7 +162,7 @@ class AsyncK8sClient:
                 await asyncio.sleep(0.05 * (2**attempt))
         raise RuntimeError(f"K8s API {method} {path} exhausted retries: {last_err}")
 
-    async def ensure_namespace(self, namespace: str, active_preset: str) -> None:
+    async def ensure_namespace(self, namespace: str) -> None:
         existing = await self.request("GET", f"/api/v1/namespaces/{namespace}", allow_404=True)
         if existing is None:
             await self.request(
@@ -171,23 +171,28 @@ class AsyncK8sClient:
                 body={
                     "apiVersion": "v1",
                     "kind": "Namespace",
-                    "metadata": {
-                        "name": namespace,
-                        "annotations": {"kube-sim.io/active-preset": active_preset},
-                    },
+                    "metadata": {"name": namespace},
                 },
                 allow_409=True,
             )
+
+    async def delete_collection(self, path: str, *, selector: str = "") -> None:
+        if selector:
+            path = f"{path}?labelSelector={selector}"
         await self.request(
-            "PATCH",
-            f"/api/v1/namespaces/{namespace}",
+            "DELETE", path, allow_404=True,
             body={
-                "metadata": {
-                    "annotations": {"kube-sim.io/active-preset": active_preset},
-                }
+                "apiVersion": "v1",
+                "kind": "DeleteOptions",
+                "propagationPolicy": "Background",
             },
-            content_type="application/merge-patch+json",
         )
+        for _ in range(120):
+            remaining = await self.request("GET", path, allow_404=True)
+            if remaining is None or not remaining.get("items"):
+                return
+            await asyncio.sleep(0.2)
+        raise RuntimeError(f"Timed out deleting Kubernetes resources at {path}")
 
     async def wipe_workload_pods(self, namespace: str) -> None:
         await self.request(

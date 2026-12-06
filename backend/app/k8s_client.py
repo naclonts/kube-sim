@@ -165,18 +165,6 @@ class AsyncK8sClient:
         response.raise_for_status()
         return response.json()
 
-    async def get_namespace_active_preset(self, namespace: str) -> str | None:
-        """Read kube-sim.io/active-preset annotation from the workload namespace if it exists."""
-        client = self._require_client()
-        resp = await client.get(f"/api/v1/namespaces/{namespace}")
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        meta = resp.json().get("metadata") or {}
-        annotations = meta.get("annotations") or {}
-        val = annotations.get("kube-sim.io/active-preset")
-        return str(val) if val else None
-
     async def watch_collection(
         self,
         path: str,

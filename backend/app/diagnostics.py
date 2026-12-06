@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.k8s_parser import ParsedNode, ParsedPod
+from app.scheduling import WorkloadScheduling
 from app.schemas import (
     FailureCategory,
     NodeFitCode,
@@ -74,6 +75,7 @@ class NodeEvalCacheEntry:
     name: str
     spine: str
     rack: str
+    zone: str
     node_pool: str
     gpu_product: str
     gpu_mode: str
@@ -143,6 +145,7 @@ class ClusterDiagnosticIndex:
                     name=snap.name,
                     spine=snap.spine,
                     rack=snap.rack,
+                    zone=snap.zone,
                     node_pool=snap.nodePool,
                     gpu_product=snap.gpuProduct,
                     gpu_mode=snap.gpuMode,
@@ -368,29 +371,39 @@ def diagnose_workload(
 ) -> WorkloadDiagnosis:
     """Run full cluster-wide X-Ray node fit classification + root-cause diagnosis."""
     raw_evals: list[tuple[NodeEvalCacheEntry, bool, NodeFitCode, str, int]] = []
-    rack_packable_pods: dict[str, int] = defaultdict(int)
+    packable_by_domain: dict[str, int] = defaultdict(int)
+    topology = rep_pod.required_topology
 
-    # Count already-running pods of this workload per rack (for podAffinity rack co-location)
+    def domain_for(entry: NodeEvalCacheEntry) -> str:
+        if topology == "kube-sim.io/spine":
+            return entry.spine
+        if topology == "kubernetes.io/hostname":
+            return entry.name
+        if topology == "topology.kubernetes.io/zone":
+            return entry.zone
+        return entry.rack
+
+    domains_by_node = {entry.name: domain_for(entry) for entry in diag_index.entries}
+
+    # Count already-running members toward the required topology domain.
     for p in all_workload_pods:
         if p.phase == "Running" and p.node_name:
-            r_name = node_rack_by_name.get(p.node_name)
-            if r_name:
-                rack_packable_pods[r_name] += 1
+            domain = domains_by_node.get(p.node_name) or node_rack_by_name.get(p.node_name)
+            if domain:
+                packable_by_domain[domain] += 1
 
     for entry in diag_index.entries:
         fit, code, detail, packable = _evaluate_single_node_for_pod(entry, rep_pod)
         if fit:
-            rack_packable_pods[entry.rack] += packable
+            packable_by_domain[domains_by_node[entry.name]] += packable
         raw_evals.append((entry, fit, code, detail, packable))
 
-    # Multi-pod single-rack co-location enforcement if requiredRackTopology is active
-    enforce_rack_quorum = (
-        workload.requiredRackTopology
-        and rep_pod.required_rack is None
+    enforce_domain_quorum = (
+        (bool(topology) or (workload.requiredRackTopology and rep_pod.required_rack is None))
         and workload.totalPods > 1
         and workload.phase != "Running"
     )
-    needed_total_in_rack = workload.totalPods
+    needed_in_domain = workload.totalPods
 
     evaluations: list[NodeFitEvaluation] = []
     rejected_by_code: Counter[str] = Counter()
@@ -398,12 +411,13 @@ def diagnose_workload(
     had_individual_fit_rejected_by_rack = False
 
     for entry, fit, code, detail, _ in raw_evals:
-        if fit and enforce_rack_quorum and rack_packable_pods[entry.rack] < needed_total_in_rack:
+        domain = domains_by_node[entry.name]
+        if fit and enforce_domain_quorum and packable_by_domain[domain] < needed_in_domain:
             fit = False
             code = "TOPOLOGY_MISMATCH"
             detail = (
-                f"Rack {entry.rack} fits at most {rack_packable_pods[entry.rack]}/{needed_total_in_rack} pods "
-                "(requires single-rack placement)"
+                f"{domain} fits at most {packable_by_domain[domain]}/{needed_in_domain} pods "
+                "(requires a single topology domain)"
             )
             had_individual_fit_rejected_by_rack = True
 
@@ -426,7 +440,6 @@ def diagnose_workload(
     failure_cat = _determine_failure_category(
         workload=workload,
         rep_pod=rep_pod,
-        all_workload_pods=all_workload_pods,
         diag_index=diag_index,
         rejected_by_code=rejected_by_code,
         fit_count=fit_count,
@@ -475,18 +488,22 @@ def _matching_cluster_free_gpu_units(
 def _determine_failure_category(
     workload: WorkloadItem,
     rep_pod: ParsedPod,
-    all_workload_pods: list[ParsedPod],
     diag_index: ClusterDiagnosticIndex,
     rejected_by_code: Counter[str],
     fit_count: int,
     had_individual_fit_rejected_by_rack: bool,
 ) -> FailureCategory:
+    if workload.admissionStatus == "Preempted":
+        return "PREEMPTED"
+    if workload.admissionStatus == "QuotaQueued":
+        return "QUOTA_QUEUED"
     if workload.phase == "Running":
         return "NONE"
 
+    if workload.admissionStatus == "GangWaiting" and (fit_count or workload.phase == "Pending"):
+        return "GANG_QUORUM_WAIT"
+
     if workload.phase == "Pending":
-        if any(p.is_scheduling_gated for p in all_workload_pods) or workload.isGang:
-            return "GANG_QUORUM_WAIT"
         return "SCHEDULER_QUEUE"
 
     # Workload is Unschedulable: determine root-cause FailureCategory
@@ -516,32 +533,11 @@ def _determine_failure_category(
     if (rep_pod.required_spine or rep_pod.required_rack or workload.requiredRackTopology) and fit_count == 0:
         if rejected_by_code.get("TOPOLOGY_MISMATCH", 0) > 0:
             # Verify whether relaxing spine/rack selector allows at least one node in the cluster to fit
-            relaxed_pod = ParsedPod(
-                name=rep_pod.name,
-                namespace=rep_pod.namespace,
-                workload_id=rep_pod.workload_id,
-                workload_type=rep_pod.workload_type,
-                priority_class=rep_pod.priority_class,
-                util_profile=rep_pod.util_profile,
-                phase=rep_pod.phase,
-                node_name=rep_pod.node_name,
-                scheduler_message=rep_pod.scheduler_message,
-                is_scheduling_gated=rep_pod.is_scheduling_gated,
-                gang_id=rep_pod.gang_id,
-                gang_size=rep_pod.gang_size,
-                cpu_cores=rep_pod.cpu_cores,
-                ram_mib=rep_pod.ram_mib,
-                gpu_resource_name=rep_pod.gpu_resource_name,
-                gpu_request=rep_pod.gpu_request,
-                gpu_indices=rep_pod.gpu_indices,
-                nvlink_contiguous=rep_pod.nvlink_contiguous,
-                target_gpu_sku=rep_pod.target_gpu_sku,
+            relaxed_pod = replace(
+                rep_pod,
                 required_spine=None,
                 required_rack=None,
-                required_node_pool=rep_pod.required_node_pool,
                 required_rack_topology=False,
-                created_at_epoch_ms=rep_pod.created_at_epoch_ms,
-                tolerations=rep_pod.tolerations,
             )
             relaxed_fits = sum(
                 1 for e in diag_index.entries if _evaluate_single_node_for_pod(e, relaxed_pod)[0]
@@ -574,6 +570,12 @@ def _build_diagnosis_headline(
 ) -> str:
     sku_label = _short_sku(rep_pod.target_gpu_sku) if rep_pod.target_gpu_sku else "GPU"
     free_units = _matching_cluster_free_gpu_units(rep_pod, diag_index)
+
+    if failure_cat == "QUOTA_QUEUED":
+        return workload.schedulerMessage or f"Waiting for admission to {workload.queueName or 'the Kueue queue'}."
+
+    if failure_cat == "PREEMPTED":
+        return workload.schedulerMessage or "The scheduler preempted this workload."
 
     if workload.phase == "Running":
         return (
@@ -643,6 +645,7 @@ def build_workloads_and_diagnoses(
     pods: list[ParsedPod],
     diag_index: ClusterDiagnosticIndex,
     node_rack_by_name: dict[str, str],
+    scheduling: dict[str, WorkloadScheduling] | None = None,
 ) -> tuple[list[WorkloadItem], dict[str, tuple[ParsedPod, list[ParsedPod]]]]:
     """Group pods into WorkloadItems, classify non-Running workloads, and sort deterministically."""
     by_wl: dict[str, list[ParsedPod]] = defaultdict(list)
@@ -653,10 +656,12 @@ def build_workloads_and_diagnoses(
     wl_pods_lookup: dict[str, tuple[ParsedPod, list[ParsedPod]]] = {}
 
     for wl_id, wl_pods in by_wl.items():
+        workload_scheduling = (scheduling or {}).get(wl_id, WorkloadScheduling())
         wl_pods_sorted = sorted(wl_pods, key=lambda p: p.name)
         running_cnt = sum(1 for p in wl_pods_sorted if p.phase == "Running")
         pending_cnt = sum(1 for p in wl_pods_sorted if p.phase == "Pending")
         unsched_cnt = sum(1 for p in wl_pods_sorted if p.phase == "Unschedulable")
+        pending_cnt = max(pending_cnt, workload_scheduling.desired_pods)
 
         if unsched_cnt > 0:
             wl_phase: WorkloadPhase = "Unschedulable"
@@ -666,20 +671,23 @@ def build_workloads_and_diagnoses(
             wl_phase = "Running"
 
         # Pick representative pod (prefer unschedulable -> pending -> first pod)
-        rep_pod = next(
-            (p for p in wl_pods_sorted if p.phase == "Unschedulable"),
-            next((p for p in wl_pods_sorted if p.phase == "Pending"), wl_pods_sorted[0]),
+        rep_pod = min(
+            wl_pods_sorted,
+            key=lambda p: (_PHASE_SORT_RANK[p.phase], -p.gpu_request, -p.cpu_cores, -p.ram_mib),
         )
 
-        sched_msg = next(
+        sched_msg = workload_scheduling.message or next(
             (p.scheduler_message for p in wl_pods_sorted if p.scheduler_message),
             None,
         )
 
         gang_id = next((p.gang_id for p in wl_pods_sorted if p.gang_id), None)
         declared_gang_size = next((p.gang_size for p in wl_pods_sorted if p.gang_size), None)
-        is_gang = gang_id is not None or any(p.is_scheduling_gated for p in wl_pods_sorted)
-        total_pods = max(len(wl_pods_sorted), declared_gang_size or 0)
+        total_pods = max(len(wl_pods_sorted), declared_gang_size or 0,
+                         workload_scheduling.desired_pods, workload_scheduling.gang_min_count or 0)
+        is_gang = gang_id is not None or bool(workload_scheduling.gang_min_count) or (
+            workload_scheduling.kind in {"Job", "JobSet"} and workload_scheduling.desired_pods > 1
+        )
 
         created_ms = min((p.created_at_epoch_ms for p in wl_pods_sorted if p.created_at_epoch_ms > 0), default=0)
 
@@ -690,7 +698,7 @@ def build_workloads_and_diagnoses(
                 nodeName=p.node_name,
                 schedulerMessage=p.scheduler_message,
             )
-            for p in wl_pods_sorted
+            for p in wl_pods_sorted if not p.virtual
         ]
 
         item = WorkloadItem(
@@ -701,6 +709,10 @@ def build_workloads_and_diagnoses(
             phase=wl_phase,
             failureCategory="NONE",
             schedulerMessage=sched_msg,
+            controllerKind=workload_scheduling.kind,
+            schedulerStrategy=workload_scheduling.strategy,
+            queueName=workload_scheduling.queue_name,
+            admissionStatus=workload_scheduling.admission_status,
             isGang=is_gang,
             gangId=gang_id,
             totalPods=total_pods,
@@ -719,7 +731,11 @@ def build_workloads_and_diagnoses(
             pods=pod_summaries,
         )
 
-        if wl_phase != "Running":
+        if item.admissionStatus == "Preempted":
+            item.failureCategory = "PREEMPTED"
+        elif item.admissionStatus == "QuotaQueued":
+            item.failureCategory = "QUOTA_QUEUED"
+        elif wl_phase != "Running":
             diag = diagnose_workload(
                 workload=item,
                 rep_pod=rep_pod,

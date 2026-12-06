@@ -242,7 +242,6 @@ def _make_pod(
     nvlink_contiguous: bool = False,
     gang_id: str | None = None,
     gang_size: int | None = None,
-    scheduling_gated: bool = False,
     tolerate_gpu: bool | None = None,
     rack_affinity_workload: str | None = None,
 ) -> dict[str, Any]:
@@ -293,8 +292,6 @@ def _make_pod(
         spec["nodeName"] = node_name
     if node_selector:
         spec["nodeSelector"] = dict(node_selector)
-    if scheduling_gated:
-        spec["schedulingGates"] = [{"name": "kube-sim.io/gang-quorum"}]
     if rack_affinity_workload:
         spec["affinity"] = {
             "podAffinity": {
@@ -525,14 +522,15 @@ def generate_scenario(preset_id: str) -> ScenarioPlan:
     # ------------------------------------------------------------------
     # 1. H100-WHOLE FLEET (8 GPUs, 192c, 1536Gi)
     # Invariants after Step 8:
-    # - spine-00 nodes NEVER have >= 3 free GPUs (max 2 free on spine-00!)
+    # - spine-00 nodes have at most 2 free GPUs except for the hotspot comparison slots.
     # - spine-01+ has `12 * scale` nodes with 3 free GPUs (72c, 512Gi free) -> fits 3-GPU pods globally!
     # - spine-01+ has `8 * scale` nodes with 4 free GPUs + ONLY 12Gi free RAM (64c free CPU) -> STRANDED_BY_RAM!
     # - `4` nodes (scale=1) / `8` (scale>=5) have 4 free GPUs + ample CPU/RAM filled by live kube-scheduler in Step 8!
     # - Remaining fragmented nodes have 1 or 2 free GPUs; full nodes have 0 free GPUs.
-    # - ZERO nodes have >= 5 free GPUs -> 8-GPU pods hit FRAGMENTED_GPU!
+    # - The hotspot leaves two empty H100 nodes for the partial vs. atomic placement comparison.
     # ------------------------------------------------------------------
     h100_slots = pool_slots["h100-whole"]
+    comparison_rack = h100_slots[0][1]
     sched_h100_count = 4 if scale == 1 else 8
     ram_stranded_h100_target = (10 if is_hotspot else 8) * scale
     three_free_non_s00_target = (8 if is_hotspot else 12) * scale
@@ -542,12 +540,16 @@ def generate_scenario(preset_id: str) -> ScenarioPlan:
     ram_stranded_h100_assigned = 0
     three_free_assigned = 0
     frag_h100_assigned = 0
+    comparison_nodes = 0
 
     for idx, (spine, rack) in enumerate(h100_slots):
         name = f"node-{spine}-{rack.split('-')[-1]}-h100-{idx + 1:04d}"
 
         role = "full"
-        if spine != "spine-00" and sched_h100_assigned < sched_h100_count:
+        if is_hotspot and rack == comparison_rack and comparison_nodes < 2:
+            role = "comparison_slot"
+            comparison_nodes += 1
+        elif spine != "spine-00" and sched_h100_assigned < sched_h100_count:
             role = "open4_for_scheduler"
             sched_h100_assigned += 1
         elif spine != "spine-00" and ram_stranded_h100_assigned < ram_stranded_h100_target:
@@ -566,6 +568,8 @@ def generate_scenario(preset_id: str) -> ScenarioPlan:
         )
         nodes.append(node)
 
+        if role == "comparison_slot":
+            continue
         if role == "open4_for_scheduler":
             post_schedule_false_island_nodes.append(name)
             wl_id, pod_name, gang_id, gang_sz = assigner.next_ids(
@@ -638,18 +642,19 @@ def generate_scenario(preset_id: str) -> ScenarioPlan:
             free_gpus = 2 if (frag_h100_assigned % 2 == 0) else 1
             used_second = 6 - 4 if free_gpus == 2 else 7 - 4
             sec_indices = "4,5" if used_second == 2 else "4,5,6"
+            priority = "critical" if is_hotspot and rack == comparison_rack else "normal"
             for g_cnt, g_idx, wtype in [
                 (4, "0,1,2,3", "finetuning"),
                 (used_second, sec_indices, "inference-realtime"),
             ]:
                 uprof = pick_util("train" if g_cnt == 4 else "infer")
-                wl_id, pod_name, _, _ = assigner.next_ids(f"h100-fr{g_cnt}", wtype, "normal", uprof)
+                wl_id, pod_name, _, _ = assigner.next_ids(f"h100-fr{g_cnt}", wtype, priority, uprof)
                 baseline_pods.append(
                     _make_pod(
                         name=pod_name,
                         workload_id=wl_id,
                         workload_type=wtype,
-                        priority_class="normal",
+                        priority_class=priority,
                         util_profile=uprof,
                         cpu=72 if g_cnt == 4 else 40,
                         memory_gi=512 if g_cnt == 4 else 320,
@@ -1396,11 +1401,11 @@ def generate_scenario(preset_id: str) -> ScenarioPlan:
     )
 
     # ------------------------------------------------------------------
-    # 7. PENDING GANG-GATED WORKLOADS (SchedulingGated -> GANG_QUORUM_WAIT)
+    # 7. PENDING GANG WORKLOADS (the strategy driver selects the admission policy)
     # ------------------------------------------------------------------
     pending_gang_pods: list[dict[str, Any]] = []
     gang_defs = [
-        ("wl-gang-llama4-405b-pretrain", "pretraining", "critical", "compute-bound", "NVIDIA-H100-80GB", 8, 8, 128, 1024),
+        ("wl-gang-llama4-405b-pretrain", "pretraining", "critical", "compute-bound", "NVIDIA-H100-80GB", 4 if is_hotspot else 8, 8, 128, 1024),
         ("wl-gang-deepseek-moe-train", "pretraining", "high", "compute-bound", "NVIDIA-H100-80GB", 6, 8, 128, 1024),
         ("wl-gang-qwen72b-rlhf", "finetuning", "high", "vram-heavy", "NVIDIA-A100-80GB", 4, 8, 96, 768),
         ("wl-gang-mixtral-dpo", "finetuning", "normal", "compute-bound", "NVIDIA-A100-80GB", 4, 4, 48, 384),
@@ -1432,6 +1437,10 @@ def generate_scenario(preset_id: str) -> ScenarioPlan:
 
     for wl_id, wtype, prio, uprof, sku, g_size, gpus_per_pod, cpu_c, mem_g in gang_defs:
         gang_id = wl_id.replace("wl-", "")
+        selector = {"nvidia.com/gpu.product": sku}
+        if is_hotspot and wl_id == "wl-gang-llama4-405b-pretrain":
+            selector["kube-sim.io/spine"] = "spine-00"
+            selector["topology.kubernetes.io/rack"] = comparison_rack
         for p_i in range(g_size):
             pending_gang_pods.append(
                 _make_pod(
@@ -1444,11 +1453,10 @@ def generate_scenario(preset_id: str) -> ScenarioPlan:
                     memory_gi=mem_g,
                     gpu_resource="nvidia.com/gpu",
                     gpu_count=gpus_per_pod,
-                    node_selector={"nvidia.com/gpu.product": sku},
+                    node_selector=selector,
                     target_gpu_sku=sku,
                     gang_id=gang_id,
                     gang_size=g_size,
-                    scheduling_gated=True,
                 )
             )
 

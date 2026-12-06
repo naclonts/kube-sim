@@ -4,6 +4,8 @@ import type {
   NodeType,
   ScenarioApplyRequest,
   ScenariosResponse,
+  WorkloadCreateRequest,
+  WorkloadForm,
   WorkloadDiagnosis,
   YamlKind,
   YamlManifestResponse,
@@ -15,7 +17,9 @@ async function scenarioRequest<T>(url: string, options?: RequestInit): Promise<T
   if (!response.ok) {
     const detail = payload?.detail;
     throw new Error(
-      typeof detail === "string" ? detail : `Scenario request failed (${response.status}).`
+      typeof detail === "string" ? detail :
+        Array.isArray(detail) ? detail.map((entry) => entry.msg).filter(Boolean).join(" ") :
+          `Request failed (${response.status}).`
     );
   }
   return payload as T;
@@ -36,6 +40,22 @@ export function deleteNode(name: string): Promise<ClusterSnapshot> {
 export function deleteWorkload(workloadId: string): Promise<ClusterSnapshot> {
   return scenarioRequest(`/api/workloads/${encodeURIComponent(workloadId)}`, {
     method: "DELETE",
+  });
+}
+
+export function previewWorkload(workload: WorkloadCreateRequest): Promise<{ yaml: string; form: WorkloadForm | null }> {
+  return scenarioRequest("/api/workloads/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(workload),
+  });
+}
+
+export function createWorkload(workload: WorkloadCreateRequest): Promise<{ workloadId: string }> {
+  return scenarioRequest("/api/workloads", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(workload),
   });
 }
 

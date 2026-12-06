@@ -214,7 +214,6 @@ def _make_raw_pod(
     node_selector: dict[str, str] | None = None,
     gang_id: str | None = None,
     gang_size: int | None = None,
-    scheduling_gated: bool = False,
     unschedulable_msg: str | None = None,
     require_same_rack: bool = False,
     created_ts: str = "2026-12-05T08:00:00Z",
@@ -256,25 +255,10 @@ def _make_raw_pod(
         spec["nodeName"] = node_name
     if node_selector:
         spec["nodeSelector"] = node_selector
-    if scheduling_gated:
-        spec["schedulingGates"] = [{"name": "kube-sim.io/gang-quorum"}]
-
     if node_name:
         status: dict[str, Any] = {
             "phase": "Running",
             "conditions": [{"type": "PodScheduled", "status": "True"}],
-        }
-    elif scheduling_gated:
-        status = {
-            "phase": "Pending",
-            "conditions": [
-                {
-                    "type": "PodScheduled",
-                    "status": "False",
-                    "reason": "SchedulingGated",
-                    "message": "Scheduling is blocked by gate kube-sim.io/gang-quorum",
-                }
-            ],
         }
     elif unschedulable_msg:
         status = {
@@ -524,7 +508,7 @@ def generate_synthetic_cluster(
                     node_name=name,
                 )
 
-    # Seed Pending Gang-Gated workloads (GANG_QUORUM_WAIT)
+    # Seed the demonstration gangs. The selected demo strategy controls admission.
     for g_idx in range(4):
         wl_id = f"wl-gang-llama405b-{g_idx:02d}"
         gang_id = f"gang-llama405b-{g_idx:02d}"
@@ -543,7 +527,6 @@ def generate_synthetic_cluster(
                 target_gpu_sku="NVIDIA-H100-80GB",
                 gang_id=gang_id,
                 gang_size=4,
-                scheduling_gated=True,
             )
 
     # Seed Unschedulable workloads spanning every FailureCategory

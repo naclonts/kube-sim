@@ -1,7 +1,9 @@
 SHELL := /usr/bin/env bash
 REPO_ROOT := $(CURDIR)
-KUBECONFIG ?= $(REPO_ROOT)/.kwok/clusters/kube-sim/kubeconfig
+KUBECONFIG ?= $(REPO_ROOT)/.kwok/clusters/kube-sim/kubeconfig.yaml
 PRESET ?= default-500
+STRATEGY ?= kueue
+SCORING ?= spread
 RESEED ?= 0
 KEEP_CLUSTER ?= 0
 UV_CACHE_DIR := $(REPO_ROOT)/.cache/uv
@@ -11,19 +13,19 @@ UV_CACHE_DIR := $(REPO_ROOT)/.cache/uv
 
 help:
 	@echo "kube-sim developer commands:"
-	@echo "  make run [PRESET=...] [RESEED=1]  Start full stack (KWOK + Seeder + Backend :8765 + UI :5173)"
+	@echo "  make run [PRESET=...] [STRATEGY=...] [SCORING=...] [RESEED=1]  Start full stack"
 	@echo "  make stop                         Stop UI, Backend, and pause KWOK cluster processes"
 	@echo "  make install-kwok                 Download kwokctl & kwok v0.8.0 into ./bin/"
-	@echo "  make cluster-up                   Create/start KWOK cluster 'kube-sim' (--runtime=binary)"
+	@echo "  make cluster-up                   Create/start Docker KWOK cluster 'kube-sim'"
 	@echo "  make cluster-down                 Delete KWOK cluster 'kube-sim'"
 	@echo "  make cluster-status               Show live KWOK cluster & workload status"
-	@echo "  make seed [PRESET=...]            Seed scenario (empty|default-500|fragmented-hotspot|stress-2500|stress-5000)"
+	@echo "  make seed [PRESET=...] [STRATEGY=kueue|k8s-native|raw] [SCORING=spread|binpack]"
 	@echo "  make backend / backend-dev        Run FastAPI backend bridge on http://127.0.0.1:8765"
 	@echo "  make ui / ui-dev                  Run Vite web visualizer on http://127.0.0.1:5173"
 	@echo "  make test                         Run seeder, backend, and UI test suites"
 
 run:
-	PRESET="$(PRESET)" RESEED="$(RESEED)" KEEP_CLUSTER="$(KEEP_CLUSTER)" "$(REPO_ROOT)/scripts/run.sh"
+	PRESET="$(PRESET)" STRATEGY="$(STRATEGY)" SCORING="$(SCORING)" RESEED="$(RESEED)" KEEP_CLUSTER="$(KEEP_CLUSTER)" "$(REPO_ROOT)/scripts/run.sh"
 
 stop:
 	"$(REPO_ROOT)/scripts/stop.sh"
@@ -41,7 +43,7 @@ cluster-status:
 	"$(REPO_ROOT)/scripts/cluster.sh" status
 
 seed:
-	"$(REPO_ROOT)/scripts/seed.sh" --preset "$(PRESET)"
+	"$(REPO_ROOT)/scripts/seed.sh" --preset "$(PRESET)" --strategy "$(STRATEGY)" --scoring "$(SCORING)"
 
 backend backend-dev:
 	@export KUBECONFIG="$(KUBECONFIG)" UV_CACHE_DIR="$(UV_CACHE_DIR)"; \

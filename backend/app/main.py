@@ -15,11 +15,17 @@ from fastapi.responses import Response
 from app.schemas import (
     ClusterSnapshot,
     HealthResponse,
+    ScenarioApplyRequest,
     ScenarioApplyResponse,
     ScenarioFile,
     ScenarioNodeCreate,
     ScenariosResponse,
+    SchedulingStrategyId,
+    ScoringProfileId,
+    WorkloadCreated,
+    WorkloadCreateRequest,
     WorkloadDiagnosis,
+    WorkloadPreview,
     YamlManifestResponse,
 )
 from app.state_manager import ClusterStateManager
@@ -92,8 +98,30 @@ def create_app(state_manager: ClusterStateManager | None = None) -> FastAPI:
 
     @app.post("/api/scenarios/{preset_id}/apply", response_model=ScenarioApplyResponse)
     @app.post("/api/scenarios/{preset_id}", response_model=ScenarioApplyResponse)
-    async def apply_scenario(preset_id: str, request: Request) -> ScenarioApplyResponse:
-        return await _mgr(request).apply_scenario(preset_id)
+    async def apply_scenario(
+        preset_id: str, request: Request, options: ScenarioApplyRequest | None = None,
+        strategy: SchedulingStrategyId | None = None, scoringProfile: ScoringProfileId | None = None,
+    ) -> ScenarioApplyResponse:
+        options = options or ScenarioApplyRequest()
+        return await _mgr(request).apply_scenario(preset_id, ScenarioApplyRequest(
+            strategy=options.strategy or strategy, scoringProfile=options.scoringProfile or scoringProfile
+        ))
+
+    @app.post("/api/strategy/apply", response_model=ScenarioApplyResponse)
+    async def apply_strategy(options: ScenarioApplyRequest, request: Request) -> ScenarioApplyResponse:
+        return await _mgr(request).apply_strategy(options)
+
+    @app.post("/api/workloads/preview", response_model=WorkloadPreview)
+    async def preview_workload(workload: WorkloadCreateRequest, request: Request) -> WorkloadPreview:
+        return _mgr(request).preview_workload(workload)
+
+    @app.post("/api/workloads", status_code=201, response_model=WorkloadCreated)
+    async def create_workload(workload: WorkloadCreateRequest, request: Request) -> WorkloadCreated:
+        return await _mgr(request).create_workload(workload)
+
+    @app.delete("/api/workloads/{workload_id}", response_model=ClusterSnapshot)
+    async def delete_workload(workload_id: str, request: Request) -> ClusterSnapshot:
+        return await _mgr(request).delete_workload(workload_id)
 
     @app.get("/api/diagnose/{workload_id}", response_model=WorkloadDiagnosis)
     async def get_workload_diagnosis(workload_id: str, request: Request) -> WorkloadDiagnosis:

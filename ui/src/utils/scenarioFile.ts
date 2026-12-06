@@ -1,9 +1,14 @@
 import type { ClusterSnapshot, GpuLine, NodeSnapshot, WorkloadItem, WorkloadPodSummary } from "../types/cluster";
 import { FAILURE_CATEGORY_META } from "./format";
 
-type OfflineScenario = Pick<ClusterSnapshot, "activePreset" | "nodes" | "workloads"> & {
+type StrategyFields = Pick<WorkloadItem, "controllerKind" | "schedulerStrategy" | "queueName" | "admissionStatus">;
+type SavedWorkload = Omit<WorkloadItem, keyof StrategyFields> & Partial<StrategyFields>;
+
+type OfflineScenario = Pick<ClusterSnapshot, "activePreset" | "nodes"> &
+  Partial<Pick<ClusterSnapshot, "activeStrategy" | "scoringProfile">> & {
   version: 1;
   mode: "offline";
+  workloads: SavedWorkload[];
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -58,7 +63,11 @@ function isPod(value: unknown): value is WorkloadPodSummary {
     hasFields(value, "nullableString", ["nodeName", "schedulerMessage"]);
 }
 
-function isWorkload(value: unknown): value is WorkloadItem {
+function isStrategy(value: unknown): boolean {
+  return value === "kueue" || value === "k8s-native" || value === "raw";
+}
+
+function isWorkload(value: unknown): value is SavedWorkload {
   return isRecord(value) && isWorkloadPhase(value.phase) &&
     hasFields(value, "string", [
       "workloadId", "workloadType", "priorityClass", "utilProfile", "gpuResourceName",
@@ -67,6 +76,11 @@ function isWorkload(value: unknown): value is WorkloadItem {
     hasFields(value, "nullableString", [
       "schedulerMessage", "gangId", "targetGpuSku", "requiredSpine",
     ]) &&
+    (value.controllerKind === undefined || value.controllerKind === "Pod" ||
+      value.controllerKind === "Job" || value.controllerKind === "JobSet" || value.controllerKind === "Deployment") &&
+    (value.schedulerStrategy === undefined || isStrategy(value.schedulerStrategy)) &&
+    (value.queueName === undefined || hasFields(value, "nullableString", ["queueName"])) &&
+    (value.admissionStatus === undefined || hasFields(value, "nullableString", ["admissionStatus"])) &&
     hasFields(value, "boolean", ["isGang", "nvlinkContiguous", "requiredRackTopology"]) &&
     hasFields(value, "number", [
       "totalPods", "runningPods", "pendingPods", "unschedulablePods", "perPodGpuRequest",
@@ -78,6 +92,8 @@ function isWorkload(value: unknown): value is WorkloadItem {
 export function isOfflineScenario(value: object): value is OfflineScenario {
   return isRecord(value) && value.version === 1 && value.mode === "offline" &&
     hasFields(value, "nullableString", ["activePreset"]) &&
+    (value.activeStrategy === undefined || isStrategy(value.activeStrategy)) &&
+    (value.scoringProfile === undefined || value.scoringProfile === "spread" || value.scoringProfile === "binpack") &&
     Array.isArray(value.nodes) && value.nodes.every(isNode) &&
     new Set(value.nodes.map((node) => node.name)).size === value.nodes.length &&
     Array.isArray(value.workloads) && value.workloads.every(isWorkload);

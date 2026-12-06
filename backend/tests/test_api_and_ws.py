@@ -7,7 +7,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from app.demo_generator import generate_synthetic_cluster
+from app.demo_generator import generate_synthetic_cluster, make_scenario_node
 from app.main import create_app
 from app.schemas import ClusterSnapshot, HealthResponse, ScenariosResponse, WorkloadDiagnosis
 from app.state_manager import ClusterStateManager
@@ -270,7 +270,83 @@ async def test_demo_mode_scenario_switching_and_k8s_watch_410_recovery(
     mgr._raw_nodes.clear()
     mgr._stop_event.clear()
     fake_client = FakeK8sClient()
-    await mgr._watch_resource_loop(fake_client, "/api/v1/nodes", "99", is_node=True)  # type: ignore[arg-type]
+    await mgr._watch_resource_loop(
+        fake_client, "/api/v1/nodes", "99", target_store=mgr._raw_nodes  # type: ignore[arg-type]
+    )
     assert fake_client.list_calls == 1
     assert set(mgr._raw_nodes.keys()) == {"watch-node-1", "watch-node-2"}
     await asyncio.sleep(0)
+
+
+async def test_suspended_kueue_jobset_appears_before_pods() -> None:
+    import yaml
+    from httpx import ASGITransport, AsyncClient
+
+    mgr = ClusterStateManager(enable_background_loops=False)
+    node = make_scenario_node("test-h100", "h100-whole")
+    job_name = "queued-training"
+    template = {
+        "metadata": {"annotations": {"kueue.x-k8s.io/podset-required-topology": "kube-sim.io/spine"}},
+        "spec": {
+            "nodeSelector": {"kube-sim.io/node-pool": "h100-whole"},
+            "tolerations": [{"operator": "Exists"}],
+            "containers": [{
+                "name": "gpu", "resources": {"requests": {"nvidia.com/gpu": "2", "cpu": "4", "memory": "8Gi"}},
+            }],
+        },
+    }
+    mgr.load_raw_cluster_state({node["metadata"]["name"]: node}, {}, scheduling_resources={
+        "jobsets": [{
+            "metadata": {"name": job_name, "uid": "jobset-uid", "namespace": "kube-sim-workloads",
+                         "labels": {"kueue.x-k8s.io/queue-name": "lq-training"}},
+            "spec": {
+                "suspend": True,
+                "replicatedJobs": [{"name": "workers", "replicas": 2,
+                                    "template": {"spec": {"parallelism": 2, "template": template}}}],
+            },
+        }],
+        "admissions": [{
+            "metadata": {"name": "kueue-workload", "ownerReferences": [
+                {"uid": "jobset-uid", "name": job_name, "kind": "JobSet"},
+            ]},
+            "spec": {"queueName": "lq-training", "podSets": [{"name": "workers", "count": 4}]},
+            "status": {"conditions": [{"type": "QuotaReserved", "status": "False",
+                                       "message": "Waiting for quota"}]},
+        }],
+        "localqueues": [{"metadata": {"name": "lq-training"}, "spec": {"clusterQueue": "cq-training"}}],
+        "queues": [{
+            "metadata": {"name": "cq-training"},
+            "spec": {"cohortName": "gpu-fleet", "resourceGroups": [{
+                "flavors": [{"name": "rf-h100-whole", "resources": [
+                    {"name": "nvidia.com/gpu", "nominalQuota": "8"},
+                ]}],
+            }]},
+            "status": {"pendingWorkloads": 1, "flavorsUsage": [{"resources": [
+                {"name": "nvidia.com/gpu", "total": "4", "borrowed": "1"},
+            ]}]},
+        }],
+    })
+    app = create_app(mgr)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            snapshot = (await client.get("/api/snapshot")).json()
+            assert snapshot["activeStrategy"] == "kueue"
+            workload, = snapshot["workloads"]
+            assert workload["controllerKind"] == "JobSet"
+            assert workload["admissionStatus"] == "QuotaQueued"
+            assert workload["pendingPods"] == 4
+            assert workload["pods"] == []
+            assert workload["perPodGpuRequest"] == 2
+            queue, = snapshot["queues"]
+            assert queue["pendingWorkloads"] == 1
+            assert queue["quotaGpuAllocated"] == 4
+            assert queue["borrowedGpu"] == 1
+            assert (await client.get("/api/health")).json()["podCount"] == 0
+
+            diagnosis = (await client.get(f"/api/diagnose/{job_name}")).json()
+            assert diagnosis["failureCategory"] == "QUOTA_QUEUED"
+            assert diagnosis["fitNodeCount"] == 1
+            manifest = (await client.get(f"/api/yaml/workload/{job_name}")).json()
+            assert [doc["kind"] for doc in yaml.safe_load_all(manifest["yaml"])] == [
+                "JobSet", "Workload", "LocalQueue",
+            ]

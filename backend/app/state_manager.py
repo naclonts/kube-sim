@@ -13,7 +13,7 @@ import orjson
 from fastapi import HTTPException, WebSocket
 from httpx import HTTPError, HTTPStatusError
 
-from app import scenario_cluster
+from app import scenario_cluster, workload_creation
 from app.config import (
     SCENARIO_PRESETS,
     SEED_SCRIPT_PATH,
@@ -42,18 +42,38 @@ from app.scenario_files import (
     is_simulator_pod,
     validate_scenario_file,
 )
+from app.scheduling import (
+    CONTROLLER_COLLECTIONS,
+    QUEUE_LABEL,
+    NATIVE_API,
+    RESOURCES,
+    STRATEGIES,
+    WORKLOAD_LABEL,
+    WorkloadScheduling,
+    build_scheduling_state,
+    object_labels,
+    object_meta,
+    resource_store,
+    summarize_queues,
+)
 from app.schemas import (
     ClusterMetrics,
     ClusterSnapshot,
     HealthResponse,
     NodeSnapshot,
+    ScenarioApplyRequest,
     ScenarioApplyResponse,
     ScenarioFile,
     ScenarioNodeCreate,
     ScenarioPresetInfo,
     ScenariosResponse,
+    SchedulingStrategyId,
+    ScoringProfileId,
     WorkloadDiagnosis,
+    WorkloadCreated,
+    WorkloadCreateRequest,
     WorkloadItem,
+    WorkloadPreview,
     YamlManifestResponse,
 )
 from app.simulator import TickSimulationResult, VectorizedUtilizationSimulator
@@ -124,11 +144,17 @@ class ClusterStateManager:
         # Raw Kubernetes objects keyed by metadata.name
         self._raw_nodes: dict[str, dict[str, Any]] = {}
         self._raw_pods: dict[str, dict[str, Any]] = {}
+        self._scheduling_resources: dict[str, dict[str, dict[str, Any]]] = {
+            name: {} for name in RESOURCES
+        }
 
         # Status flags
         self._cluster_connected: bool = False
         self._using_demo_data: bool = False
         self._active_preset: str | None = None
+        self._active_strategy: SchedulingStrategyId = "kueue"
+        self._scoring_profile: ScoringProfileId = "spread"
+        self._last_applied_preset: str | None = None
         self._seeding_in_progress: bool = False
         self._last_seed_error: str | None = None
         self._seq: int = 0
@@ -139,6 +165,7 @@ class ClusterStateManager:
         self._nodes: list[NodeSnapshot] = []
         self._workloads: list[WorkloadItem] = []
         self._workloads_by_id: dict[str, WorkloadItem] = {}
+        self._workload_scheduling: dict[str, WorkloadScheduling] = {}
         self._wl_pods_lookup: dict[str, tuple[ParsedPod, list[ParsedPod]]] = {}
         self._diag_index = ClusterDiagnosticIndex([], {})
         self._static_metrics: StaticClusterMetrics | None = None
@@ -158,11 +185,7 @@ class ClusterStateManager:
         # Initialize empty compiled state (or demo fallback if enabled)
         demo_mode = get_demo_mode()
         if demo_mode in {"fallback", "only"}:
-            nodes, pods = generate_synthetic_cluster("default-500")
-            self._raw_nodes = nodes
-            self._raw_pods = pods
-            self._using_demo_data = True
-            self._active_preset = "default-500"
+            self._load_demo_preset("default-500")
         self._compile_structural_state()
 
     async def start(self) -> None:
@@ -197,6 +220,9 @@ class ClusterStateManager:
         *,
         cluster_connected: bool = True,
         active_preset: str | None = "default-500",
+        active_strategy: SchedulingStrategyId = "kueue",
+        scoring_profile: ScoringProfileId = "spread",
+        scheduling_resources: dict[str, list[dict[str, Any]]] | None = None,
     ) -> ClusterSnapshot:
         """Directly load raw K8s Node and Pod dicts and compile snapshot synchronously."""
         self._raw_nodes = dict(raw_nodes)
@@ -204,12 +230,62 @@ class ClusterStateManager:
         self._cluster_connected = cluster_connected
         self._using_demo_data = not cluster_connected
         self._active_preset = active_preset
+        self._last_applied_preset = active_preset
+        self._active_strategy = active_strategy
+        self._scoring_profile = scoring_profile
+        for name, (_, version, kind) in RESOURCES.items():
+            cache = self._scheduling_resources[name]
+            cache.clear()
+            cache.update(resource_store(
+                (scheduling_resources or {}).get(name, []), api_version=version, kind=kind
+            ))
         self._compile_structural_state()
         return self.get_snapshot()
 
     def _next_seq(self) -> int:
         self._seq += 1
         return self._seq
+
+    def _load_demo_preset(self, preset_id: str) -> None:
+        self._raw_nodes, self._raw_pods = generate_synthetic_cluster(preset_id)
+        self._using_demo_data = True
+        self._active_preset = preset_id
+        self._last_applied_preset = preset_id
+        for cache in self._scheduling_resources.values():
+            cache.clear()
+        for pod in list(self._raw_pods.values()):
+            meta = object_meta(pod)
+            labels = object_labels(pod)
+            workload_id = labels[WORKLOAD_LABEL]
+            if not workload_id.startswith("wl-gang-llama"):
+                continue
+            if self._active_strategy == "kueue":
+                self._raw_pods.pop(meta["name"])
+                self._scheduling_resources["jobs"].setdefault(workload_id, {
+                    "apiVersion": "batch/v1", "kind": "Job",
+                    "metadata": {
+                        "name": workload_id, "namespace": WORKLOAD_NAMESPACE,
+                        "creationTimestamp": meta["creationTimestamp"],
+                        "labels": {**labels, QUEUE_LABEL: "lq-training"},
+                    },
+                    "spec": {
+                        "suspend": True, "parallelism": int(labels["kube-sim.io/gang-size"]),
+                        "template": {
+                            "metadata": {"annotations": meta.get("annotations") or {}},
+                            "spec": {**pod["spec"], "restartPolicy": "Never"},
+                        },
+                    },
+                })
+            elif self._active_strategy == "k8s-native":
+                group_name = labels["kube-sim.io/gang-id"]
+                pod["spec"]["schedulingGroup"] = {"podGroupName": group_name}
+                self._scheduling_resources["podgroups"].setdefault(group_name, {
+                    "apiVersion": NATIVE_API, "kind": "PodGroup",
+                    "metadata": {"name": group_name, "namespace": WORKLOAD_NAMESPACE, "labels": labels},
+                    "spec": {"schedulingPolicy": {"gang": {"minCount": int(labels["kube-sim.io/gang-size"])}}},
+                    "status": {"conditions": [{"type": "PodGroupScheduled", "status": "False",
+                                                "reason": "Unschedulable"}]},
+                })
 
     def _compile_structural_state(self) -> None:
         """Rebuild NodeSnapshots, GpuLines, Diagnostics, StaticClusterMetrics, and NumPy arrays."""
@@ -242,8 +318,11 @@ class ClusterStateManager:
             all_bindings.append(bindings)
 
         diag_index = ClusterDiagnosticIndex(node_snapshots, parsed_nodes_by_name)
+        scheduling, virtual_pods = build_scheduling_state(
+            self._scheduling_resources, self._raw_pods, parsed_pods, self._active_strategy
+        )
         workloads, wl_pods_lookup = build_workloads_and_diagnoses(
-            parsed_pods, diag_index, node_rack_by_name
+            [*parsed_pods, *virtual_pods], diag_index, node_rack_by_name, scheduling
         )
         static_metrics = compute_static_cluster_metrics(node_snapshots, diag_index, workloads)
         sim_result = self._simulator.rebuild_topology(node_snapshots, all_bindings)
@@ -254,6 +333,7 @@ class ClusterStateManager:
         self._nodes = node_snapshots
         self._workloads = workloads
         self._workloads_by_id = {w.workloadId: w for w in workloads}
+        self._workload_scheduling = scheduling
         self._wl_pods_lookup = wl_pods_lookup
         self._diag_index = diag_index
         self._static_metrics = static_metrics
@@ -297,6 +377,12 @@ class ClusterStateManager:
             metrics=self._latest_metrics,
             nodes=self._nodes,
             workloads=self._workloads,
+            activeStrategy=self._active_strategy,
+            scoringProfile=self._scoring_profile,
+            strategies=STRATEGIES,
+            queues=summarize_queues(self._scheduling_resources["queues"],
+                                    self._scheduling_resources["localqueues"])
+            if self._active_strategy == "kueue" else [],
         )
 
     def get_scenarios(self) -> ScenariosResponse:
@@ -311,6 +397,9 @@ class ClusterStateManager:
                 for p in SCENARIO_PRESETS
             ],
             activePreset=self._active_preset,
+            activeStrategy=self._active_strategy,
+            scoringProfile=self._scoring_profile,
+            strategies=STRATEGIES,
             seedingInProgress=self._seeding_in_progress,
             lastSeedError=self._last_seed_error,
         )
@@ -321,15 +410,40 @@ class ClusterStateManager:
         if not (self._using_demo_data or self._k8s_client is not None):
             raise HTTPException(status_code=503, detail="KWOK cluster is not connected")
 
+    def _sync_namespace(self, namespace: dict[str, Any]) -> None:
+        annotations = object_meta(namespace).get("annotations") or {}
+        preset = annotations.get("kube-sim.io/active-preset") or None
+        strategy = annotations.get("kube-sim.io/active-strategy", "kueue")
+        if strategy not in {"kueue", "k8s-native", "raw"}:
+            strategy = "kueue"
+        scoring = annotations.get("kube-sim.io/scoring-profile", "spread")
+        if scoring not in {"spread", "binpack"}:
+            scoring = "spread"
+        if (preset, strategy, scoring) != (
+            self._active_preset, self._active_strategy, self._scoring_profile
+        ):
+            self._active_preset, self._active_strategy, self._scoring_profile = preset, strategy, scoring
+            if preset:
+                self._last_applied_preset = preset
+            self._dirty_event.set()
+
     async def _refresh_live_scenario(self, client: AsyncK8sClient) -> None:
-        nodes, pods = await scenario_cluster.read_cluster(client)
-        preset = await client.get_namespace_active_preset(WORKLOAD_NAMESPACE)
+        (nodes, pods), namespace, scheduling = await asyncio.gather(
+            scenario_cluster.read_cluster(client),
+            client.request("GET", scenario_cluster.NAMESPACE_PATH, allow_not_found=True),
+            asyncio.gather(*(self._list_resource(client, path, optional=True)
+                             for path, _, _ in RESOURCES.values())),
+        )
         if client is not self._k8s_client:
             raise HTTPException(status_code=503, detail="KWOK cluster disconnected during the change")
         for store, resources in ((self._raw_nodes, nodes), (self._raw_pods, pods)):
             store.clear()
-            store.update({resource["metadata"]["name"]: resource for resource in resources})
-        self._active_preset = preset
+            store.update(resource_store(resources))
+        for (name, (_, version, kind)), (items, _) in zip(RESOURCES.items(), scheduling):
+            store = self._scheduling_resources[name]
+            store.clear()
+            store.update(resource_store(items, api_version=version, kind=kind))
+        self._sync_namespace(namespace or {})
 
     async def _publish_scenario(self) -> ClusterSnapshot:
         self._compile_structural_state()
@@ -371,6 +485,7 @@ class ClusterStateManager:
                     await scenario_cluster.create_node(client, node)
                     await scenario_cluster.mark_scenario(client, None)
                     await self._refresh_live_scenario(client)
+                    await self._sync_live_queue_quota(client)
                 except HTTPError as exc:
                     raise self._k8s_mutation_error(exc) from exc
             else:
@@ -404,6 +519,7 @@ class ClusterStateManager:
                     await scenario_cluster.delete_resource(client, scenario_cluster.NODE_PATH, node)
                     await scenario_cluster.mark_scenario(client, None)
                     await self._refresh_live_scenario(client)
+                    await self._sync_live_queue_quota(client)
                 except HTTPError as exc:
                     raise self._k8s_mutation_error(exc) from exc
             else:
@@ -412,6 +528,102 @@ class ClusterStateManager:
                     del self._raw_pods[pod["metadata"]["name"]]
                 self._active_preset = None
             return await self._publish_scenario()
+
+    async def _sync_live_queue_quota(self, client: AsyncK8sClient) -> None:
+        if self._active_strategy != "kueue":
+            return
+        updated = await scenario_cluster.sync_queue_quotas(
+            client, list(self._raw_nodes.values()), list(self._raw_pods.values()),
+        )
+        self._scheduling_resources["queues"].update(updated)
+
+    async def delete_workload(self, workload_id: str) -> ClusterSnapshot:
+        async with self._scenario_lock:
+            self._require_scenario_ready()
+            if workload_id not in self._workloads_by_id:
+                raise HTTPException(status_code=404, detail=f"Workload '{workload_id}' was not found")
+            _, pods = self._wl_pods_lookup[workload_id]
+            raw_pods = [self._raw_pods[p.name] for p in pods if not p.virtual and p.name in self._raw_pods]
+            controller = self._workload_scheduling[workload_id].controller
+            client = self._k8s_client
+            if client is None:
+                for pod in raw_pods:
+                    self._raw_pods.pop(object_meta(pod)["name"], None)
+                for key in (*CONTROLLER_COLLECTIONS, "podgroups", "admissions"):
+                    for name, obj in list(self._scheduling_resources[key].items()):
+                        if obj is controller or object_labels(obj).get(WORKLOAD_LABEL) == workload_id:
+                            self._scheduling_resources[key].pop(name)
+                return await self._publish_scenario()
+
+            try:
+                owners = await self._fetch_workload_owners(raw_pods, strict=True)
+                if controller and not any(
+                    doc["kind"] == controller["kind"]
+                    and object_meta(doc).get("name") == object_meta(controller).get("name")
+                    for doc in owners
+                ):
+                    owners.append(controller)
+                roots = []
+                for obj in owners:
+                    refs = (object_meta(obj).get("ownerReferences") or [])
+                    if any(ref.get("kind") in {"Deployment", "JobSet", "Job", "CronJob"} for ref in refs):
+                        continue
+                    meta = object_meta(obj)
+                    if obj["kind"] in {"Job", "JobSet", "Deployment"} and (
+                        meta.get("namespace") or WORKLOAD_NAMESPACE
+                    ) == WORKLOAD_NAMESPACE and object_labels(obj).get(WORKLOAD_LABEL) == workload_id:
+                        roots.append(obj)
+                standalone = [pod for pod in raw_pods if not object_meta(pod).get("ownerReferences")
+                              and is_simulator_pod(pod)]
+                if not roots and not standalone:
+                    raise HTTPException(status_code=409, detail="Workload is outside the simulator scope")
+                for obj in roots:
+                    path = _owner_resource_path(
+                        obj["apiVersion"], obj["kind"], WORKLOAD_NAMESPACE, object_meta(obj)["name"]
+                    )
+                    await scenario_cluster.delete_resource(
+                        client, path.rsplit("/", 1)[0], obj, propagation_policy="Foreground"
+                    )
+                for pod in standalone:
+                    await scenario_cluster.delete_resource(client, scenario_cluster.POD_PATH, pod)
+                # Foreground deletes may still be cascading. Exclude the terminating
+                # controller immediately and let the watchers follow its dependents.
+                await self._refresh_live_scenario(client)
+                await self._sync_live_queue_quota(client)
+            except HTTPError as exc:
+                raise self._k8s_mutation_error(exc) from exc
+            return await self._publish_scenario()
+
+    def preview_workload(self, request: WorkloadCreateRequest) -> WorkloadPreview:
+        try:
+            return workload_creation.preview_workload(request, self._active_strategy, self._scoring_profile)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    async def create_workload(self, request: WorkloadCreateRequest) -> WorkloadCreated:
+        async with self._scenario_lock:
+            self._require_scenario_ready()
+            client = self._k8s_client
+            if client is None:
+                raise HTTPException(status_code=503, detail="Adding a workload requires a live KWOK cluster")
+            try:
+                manifests, _ = workload_creation.build_workload(
+                    request, self._active_strategy, self._scoring_profile
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+            name = manifests[-1]["metadata"]["name"]
+            try:
+                matching = await asyncio.gather(*(
+                    client.request("GET", f"{RESOURCES[key][0]}/{name}", allow_not_found=True)
+                    for key in CONTROLLER_COLLECTIONS
+                ))
+                if name in self._workloads_by_id or any(resource is not None for resource in matching):
+                    raise HTTPException(status_code=409, detail=f"Workload '{name}' already exists")
+                return WorkloadCreated(workloadId=await workload_creation.create_workload(client, manifests))
+            except HTTPError as exc:
+                raise self._k8s_mutation_error(exc) from exc
 
     async def import_scenario(self, saved: ScenarioFile) -> ClusterSnapshot:
         async with self._scenario_lock:
@@ -492,7 +704,7 @@ class ClusterStateManager:
         return render_pod(raw, include_managed_fields)
 
     async def _fetch_workload_owners(
-        self, raw_pods: list[dict[str, Any]]
+        self, raw_pods: list[dict[str, Any]], *, strict: bool = False
     ) -> list[dict[str, Any]]:
         client = self._k8s_client
         if client is None or not self._cluster_connected or self._using_demo_data:
@@ -515,6 +727,8 @@ class ClusterStateManager:
             try:
                 obj = await client.request("GET", path, allow_not_found=True)
             except (HTTPError, RuntimeError):
+                if strict:
+                    raise
                 return None
             if not isinstance(obj, dict):
                 return None
@@ -555,9 +769,45 @@ class ClusterStateManager:
         _, parsed_pods = self._wl_pods_lookup[workload_id]
         raw_pods = [self._raw_pods[p.name] for p in parsed_pods if p.name in self._raw_pods]
         raw_owners = await self._fetch_workload_owners(raw_pods)
+        scheduling = self._workload_scheduling[workload_id]
+        if scheduling.controller and not any(
+            doc["kind"] == scheduling.controller["kind"]
+            and object_meta(doc).get("name") == object_meta(scheduling.controller).get("name")
+            for doc in raw_owners
+        ):
+            raw_owners.insert(0, scheduling.controller)
+        if scheduling.podgroup:
+            group = scheduling.podgroup
+            raw_owners.append(group)
+            ref = (group.get("spec") or {}).get("podGroupTemplateRef") or {}
+            name = (ref.get("workload") or {}).get("workloadName")
+            if name and self._k8s_client is not None:
+                try:
+                    native_workload = await self._k8s_client.request(
+                        "GET", _owner_resource_path(NATIVE_API, "Workload", WORKLOAD_NAMESPACE, name),
+                        allow_not_found=True,
+                    )
+                except HTTPError:
+                    native_workload = None
+                if native_workload:
+                    raw_owners.append({"apiVersion": NATIVE_API, "kind": "Workload", **native_workload})
+        if scheduling.admission:
+            raw_owners.append(scheduling.admission)
+        if scheduling.queue_name:
+            queue = self._scheduling_resources["localqueues"].get(scheduling.queue_name)
+            if queue is not None:
+                raw_owners.append(queue)
         return render_workload(wl, raw_pods, include_managed_fields, raw_owners=raw_owners)
 
-    async def apply_scenario(self, preset_id: str) -> ScenarioApplyResponse:
+    async def apply_strategy(self, options: ScenarioApplyRequest) -> ScenarioApplyResponse:
+        preset = self._active_preset or self._last_applied_preset
+        if preset is None:
+            raise HTTPException(status_code=409, detail="Apply a scenario before switching strategy")
+        return await self.apply_scenario(preset, options)
+
+    async def apply_scenario(
+        self, preset_id: str, options: ScenarioApplyRequest | None = None
+    ) -> ScenarioApplyResponse:
         if preset_id not in VALID_PRESET_IDS:
             raise HTTPException(
                 status_code=400,
@@ -571,15 +821,18 @@ class ClusterStateManager:
 
         demo_mode = get_demo_mode()
         kubeconfig_path = resolve_kubeconfig_path()
+        options = options or ScenarioApplyRequest()
+        strategy = options.strategy or self._active_strategy
+        scoring = options.scoringProfile or self._scoring_profile
 
         # If connected to live KWOK and scripts/seed.sh is available, invoke real seeder
         if self._cluster_connected and SEED_SCRIPT_PATH.exists() and kubeconfig_path.exists():
             self._seeding_in_progress = True
             self._last_seed_error = None
-            msg = f"Seeding KWOK cluster with scenario '{preset_id}'..."
-            await self._broadcast_seeding_status(True, preset_id, msg)
+            msg = f"Applying '{preset_id}' with {strategy} and {scoring} scoring..."
+            await self._broadcast_seeding_status(True, preset_id, msg, strategy, scoring)
             self._seed_task = asyncio.create_task(
-                self._run_seed_subprocess(preset_id, kubeconfig_path),
+                self._run_seed_subprocess(preset_id, kubeconfig_path, strategy, scoring),
                 name=f"seed-{preset_id}",
             )
             return ScenarioApplyResponse(
@@ -593,9 +846,9 @@ class ClusterStateManager:
             self._seeding_in_progress = True
             self._last_seed_error = None
             msg = f"Applying synthetic scenario '{preset_id}' in demo mode..."
-            await self._broadcast_seeding_status(True, preset_id, msg)
+            await self._broadcast_seeding_status(True, preset_id, msg, strategy, scoring)
             self._seed_task = asyncio.create_task(
-                self._run_synthetic_seed(preset_id),
+                self._run_synthetic_seed(preset_id, strategy, scoring),
                 name=f"synthetic-seed-{preset_id}",
             )
             return ScenarioApplyResponse(
@@ -615,28 +868,31 @@ class ClusterStateManager:
             detail=f"KWOK cluster is not connected (expected kubeconfig at {kubeconfig_path})",
         )
 
-    async def _run_synthetic_seed(self, preset_id: str) -> None:
+    async def _run_synthetic_seed(
+        self, preset_id: str, strategy: SchedulingStrategyId, scoring: ScoringProfileId
+    ) -> None:
         try:
             await asyncio.sleep(0.05)
-            nodes, pods = generate_synthetic_cluster(preset_id)
-            self._raw_nodes = nodes
-            self._raw_pods = pods
-            self._active_preset = preset_id
-            self._using_demo_data = True
+            self._active_strategy = strategy
+            self._scoring_profile = scoring
+            self._load_demo_preset(preset_id)
             self._seeding_in_progress = False
             self._compile_structural_state()
             await self._broadcast_seeding_status(
-                False, preset_id, f"Scenario '{preset_id}' loaded"
+                False, preset_id, f"Scenario '{preset_id}' loaded", strategy, scoring
             )
             await self._broadcast_snapshot()
         except Exception as exc:
             self._last_seed_error = str(exc)
             self._seeding_in_progress = False
             await self._broadcast_seeding_status(
-                False, preset_id, f"Synthetic seed failed: {exc}"
+                False, preset_id, f"Synthetic seed failed: {exc}", strategy, scoring
             )
 
-    async def _run_seed_subprocess(self, preset_id: str, kubeconfig_path: Any) -> None:
+    async def _run_seed_subprocess(
+        self, preset_id: str, kubeconfig_path: Any,
+        strategy: SchedulingStrategyId, scoring: ScoringProfileId,
+    ) -> None:
         env = {**os.environ, "KUBECONFIG": str(kubeconfig_path)}
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -644,6 +900,10 @@ class ClusterStateManager:
                 str(SEED_SCRIPT_PATH),
                 "--preset",
                 preset_id,
+                "--strategy",
+                strategy,
+                "--scoring",
+                scoring,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
@@ -651,10 +911,13 @@ class ClusterStateManager:
             _, stderr_bytes = await proc.communicate()
             if proc.returncode == 0:
                 self._active_preset = preset_id
+                self._last_applied_preset = preset_id
+                self._active_strategy = strategy
+                self._scoring_profile = scoring
                 self._seeding_in_progress = False
                 self._dirty_event.set()
                 await self._broadcast_seeding_status(
-                    False, preset_id, f"Scenario '{preset_id}' applied"
+                    False, preset_id, f"Scenario '{preset_id}' applied", strategy, scoring
                 )
             else:
                 err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
@@ -662,12 +925,12 @@ class ClusterStateManager:
                 self._last_seed_error = short_err
                 self._seeding_in_progress = False
                 await self._broadcast_seeding_status(
-                    False, preset_id, f"Seed failed: {short_err}"
+                    False, preset_id, f"Seed failed: {short_err}", strategy, scoring
                 )
         except Exception as exc:
             self._last_seed_error = str(exc)
             self._seeding_in_progress = False
-            await self._broadcast_seeding_status(False, preset_id, f"Seed error: {exc}")
+            await self._broadcast_seeding_status(False, preset_id, f"Seed error: {exc}", strategy, scoring)
 
     async def register_ws_client(self, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -695,6 +958,8 @@ class ClusterStateManager:
             "timestampMs": _now_ms(),
             "clusterConnected": self._cluster_connected,
             "activePreset": self._active_preset,
+            "activeStrategy": self._active_strategy,
+            "scoringProfile": self._scoring_profile,
             "seedingInProgress": self._seeding_in_progress,
             "metrics": metrics.model_dump(),
             "nodeUtils": node_utils,
@@ -723,6 +988,8 @@ class ClusterStateManager:
         in_progress: bool,
         preset_id: str | None,
         message: str,
+        strategy: SchedulingStrategyId,
+        scoring: ScoringProfileId,
     ) -> None:
         if not self._ws_clients:
             return
@@ -730,6 +997,8 @@ class ClusterStateManager:
             "type": "seeding_status",
             "seedingInProgress": in_progress,
             "presetId": preset_id,
+            "strategyId": strategy,
+            "scoringProfile": scoring,
             "message": message,
         }
         await self._broadcast_text(orjson.dumps(payload).decode("utf-8"))
@@ -781,10 +1050,7 @@ class ClusterStateManager:
                 if was_connected:
                     logger.warning("Lost connection to K8s cluster (%s); retrying every 2s", exc)
                     if get_demo_mode() == "fallback":
-                        nodes, pods = generate_synthetic_cluster(self._active_preset or "default-500")
-                        self._raw_nodes = nodes
-                        self._raw_pods = pods
-                        self._using_demo_data = True
+                        self._load_demo_preset(self._active_preset or "default-500")
                     self._compile_structural_state()
                     await self._broadcast_snapshot()
                 await client.close()
@@ -793,54 +1059,49 @@ class ClusterStateManager:
                 except TimeoutError:
                     pass
 
-    async def _initial_k8s_sync_and_watch(self, client: AsyncK8sClient) -> None:
-        node_items, nodes_rv = await client.list_collection("/api/v1/nodes")
+    @staticmethod
+    async def _list_resource(
+        client: AsyncK8sClient, path: str, optional: bool
+    ) -> tuple[list[dict[str, Any]], str]:
         try:
-            pod_items, pods_rv = await client.list_collection(
-                f"/api/v1/namespaces/{WORKLOAD_NAMESPACE}/pods"
-            )
-        except Exception:
-            pod_items, pods_rv = [], ""
+            return await client.list_collection(path)
+        except HTTPStatusError as exc:
+            if optional and exc.response.status_code == 404:
+                return [], ""
+            raise
 
-        preset = await client.get_namespace_active_preset(WORKLOAD_NAMESPACE)
-
-        self._raw_nodes = {
-            str(item["metadata"]["name"]): item
-            for item in node_items
-            if item.get("metadata", {}).get("name")
-        }
-        self._raw_pods = {
-            str(item["metadata"]["name"]): item
-            for item in pod_items
-            if item.get("metadata", {}).get("name")
-        }
+    async def _initial_k8s_sync_and_watch(self, client: AsyncK8sClient) -> None:
+        sources = [
+            ("nodes", scenario_cluster.NODE_PATH, "", "", self._raw_nodes, False),
+            ("pods", scenario_cluster.POD_PATH, "", "", self._raw_pods, True),
+            *((name, path, version, kind, self._scheduling_resources[name], True)
+              for name, (path, version, kind) in RESOURCES.items()),
+        ]
+        collections, (namespaces, ns_rv) = await asyncio.gather(
+            asyncio.gather(*(self._list_resource(client, path, optional)
+                             for _, path, _, _, _, optional in sources)),
+            client.list_collection("/api/v1/namespaces"),
+        )
+        namespace = next((ns for ns in namespaces if object_meta(ns).get("name") == WORKLOAD_NAMESPACE), {})
+        for (_, _, version, kind, store, _), (items, _) in zip(sources, collections):
+            store.clear()
+            store.update(resource_store(items, api_version=version, kind=kind))
         self._cluster_connected = True
         self._using_demo_data = False
         self._k8s_client = client
-        self._active_preset = preset
-
+        self._sync_namespace(namespace)
         self._compile_structural_state()
         await self._broadcast_snapshot()
 
         watch_tasks = [
-            asyncio.create_task(
-                self._watch_resource_loop(client, "/api/v1/nodes", nodes_rv, is_node=True),
-                name="k8s-watch-nodes",
-            ),
-            asyncio.create_task(
-                self._watch_resource_loop(
-                    client,
-                    f"/api/v1/namespaces/{WORKLOAD_NAMESPACE}/pods",
-                    pods_rv,
-                    is_node=False,
-                ),
-                name="k8s-watch-pods",
-            ),
-            asyncio.create_task(
-                self._watch_namespace_preset_loop(client),
-                name="k8s-watch-ns",
-            ),
+            asyncio.create_task(self._watch_resource_loop(
+                client, path, rv, target_store=store, optional=optional, api_version=version, kind=kind
+            ), name=f"k8s-watch-{name}")
+            for (name, path, version, kind, store, optional), (_, rv) in zip(sources, collections)
         ]
+        watch_tasks.append(asyncio.create_task(
+            self._watch_namespace_preset_loop(client, ns_rv), name="k8s-watch-ns"
+        ))
         try:
             done, pending = await asyncio.wait(
                 watch_tasks, return_when=asyncio.FIRST_EXCEPTION
@@ -863,56 +1124,56 @@ class ClusterStateManager:
         path: str,
         initial_rv: str,
         *,
-        is_node: bool,
+        target_store: dict[str, dict[str, Any]],
+        optional: bool = False,
+        api_version: str = "",
+        kind: str = "",
     ) -> None:
         rv = initial_rv
-        target_store = self._raw_nodes if is_node else self._raw_pods
         while not self._stop_event.is_set():
             try:
                 if not rv:
                     items, rv = await client.list_collection(path)
                     target_store.clear()
-                    for item in items:
-                        name = (item.get("metadata") or {}).get("name")
-                        if name:
-                            target_store[str(name)] = item
+                    target_store.update(resource_store(items, api_version=api_version, kind=kind))
                     self._dirty_event.set()
 
                 async for ev_type, obj, new_rv in client.watch_collection(path, rv):
                     rv = new_rv
                     if ev_type == "BOOKMARK":
                         continue
-                    name = (obj.get("metadata") or {}).get("name")
+                    name = object_meta(obj).get("name")
                     if not name:
                         continue
-                    key = str(name)
                     if ev_type in {"ADDED", "MODIFIED"}:
-                        target_store[key] = obj
+                        if kind:
+                            obj = {"apiVersion": api_version, "kind": kind, **obj}
+                        target_store[name] = obj
                         self._dirty_event.set()
                     elif ev_type == "DELETED":
-                        current = target_store.get(key)
-                        if current is not None and (
-                            (current.get("metadata") or {}).get("uid")
-                            == (obj.get("metadata") or {}).get("uid")
-                        ):
-                            del target_store[key]
+                        current = target_store.get(name)
+                        if current is not None and object_meta(current).get("uid") == object_meta(obj).get("uid"):
+                            del target_store[name]
                             self._dirty_event.set()
             except WatchExpiredError:
-                # 410 Gone: reset resourceVersion so next iteration performs full LIST
                 rv = ""
-            except asyncio.CancelledError:
-                raise
+            except HTTPStatusError as exc:
+                if not optional or exc.response.status_code != 404:
+                    raise
+                if target_store:
+                    target_store.clear()
+                    self._dirty_event.set()
+                rv = ""
+                await asyncio.sleep(2)
 
-    async def _watch_namespace_preset_loop(self, client: AsyncK8sClient) -> None:
-        rv = ""
+    async def _watch_namespace_preset_loop(self, client: AsyncK8sClient, rv: str) -> None:
         while not self._stop_event.is_set():
             try:
-                preset = await client.get_namespace_active_preset(WORKLOAD_NAMESPACE)
-                if preset != self._active_preset:
-                    self._active_preset = preset
-                    self._dirty_event.set()
-
-                _, rv = await client.list_collection("/api/v1/namespaces")
+                if not rv:
+                    items, rv = await client.list_collection("/api/v1/namespaces")
+                    namespace = next((ns for ns in items
+                                      if object_meta(ns).get("name") == WORKLOAD_NAMESPACE), {})
+                    self._sync_namespace(namespace)
                 async for ev_type, obj, new_rv in client.watch_collection(
                     "/api/v1/namespaces",
                     rv,
@@ -920,12 +1181,8 @@ class ClusterStateManager:
                 ):
                     rv = new_rv
                     if ev_type in {"ADDED", "MODIFIED"}:
-                        annotations = (obj.get("metadata") or {}).get("annotations") or {}
-                        new_preset = annotations.get("kube-sim.io/active-preset") or None
-                        if new_preset != self._active_preset:
-                            self._active_preset = new_preset
-                            self._dirty_event.set()
+                        self._sync_namespace(obj)
+                    elif ev_type == "DELETED":
+                        self._sync_namespace({})
             except WatchExpiredError:
                 rv = ""
-            except asyncio.CancelledError:
-                raise

@@ -174,6 +174,10 @@ class ParsedPod:
     required_rack_topology: bool
     created_at_epoch_ms: int
     tolerations: list[dict[str, Any]] = field(default_factory=list)
+    pod_group_name: str | None = None
+    required_topology: str | None = None
+    preempted: bool = False
+    virtual: bool = False
 
 
 def parse_k8s_node(raw: dict[str, Any]) -> ParsedNode:
@@ -412,7 +416,8 @@ def parse_k8s_pod(raw: dict[str, Any]) -> ParsedPod | None:
     workload_type = labels.get("kube-sim.io/workload-type", "pretraining")
     priority_class = labels.get("kube-sim.io/priority-class", "normal")
 
-    gang_id = labels.get("kube-sim.io/gang-id") or None
+    pod_group_name = (spec.get("schedulingGroup") or {}).get("podGroupName")
+    gang_id = labels.get("kube-sim.io/gang-id") or pod_group_name
     gang_size: int | None = None
     if "kube-sim.io/gang-size" in labels:
         try:
@@ -480,10 +485,12 @@ def parse_k8s_pod(raw: dict[str, Any]) -> ParsedPod | None:
 
     required_spine = combined_selectors.get("kube-sim.io/spine")
     required_rack = combined_selectors.get("topology.kubernetes.io/rack")
+    required_topology = annotations.get("kueue.x-k8s.io/podset-required-topology")
     required_rack_topology = (
         bool(required_rack)
         or _has_rack_pod_affinity(affinity)
         or annotations.get("kube-sim.io/require-same-rack", "").strip().lower() == "true"
+        or required_topology == "topology.kubernetes.io/rack"
     )
 
     # Determine Pod phase & scheduler condition
@@ -510,14 +517,14 @@ def parse_k8s_pod(raw: dict[str, Any]) -> ParsedPod | None:
                 phase = "Pending"
                 is_scheduling_gated = True
                 if not scheduler_message:
-                    scheduler_message = "Scheduling gated waiting for gang quorum"
+                    scheduler_message = "Pod is waiting for a scheduling gate"
             elif reason == "Unschedulable":
                 phase = "Unschedulable"
             else:
                 phase = "Pending"
         elif is_scheduling_gated:
             phase = "Pending"
-            scheduler_message = "Scheduling gated waiting for gang quorum"
+            scheduler_message = "Pod is waiting for a scheduling gate"
         else:
             phase = "Pending"
 
@@ -550,4 +557,51 @@ def parse_k8s_pod(raw: dict[str, Any]) -> ParsedPod | None:
         required_rack_topology=required_rack_topology,
         created_at_epoch_ms=created_at_epoch_ms,
         tolerations=tolerations,
+        pod_group_name=pod_group_name,
+        required_topology=required_topology,
+        preempted=any(
+            c.get("type") == "DisruptionTarget" and c.get("status") == "True"
+            and c.get("reason") == "PreemptionByScheduler"
+            for c in conditions
+        ),
     )
+
+
+def parse_controller_templates(
+    controller: dict[str, Any], workload_id: str
+) -> list[tuple[ParsedPod, int]]:
+    """Read the pod templates and desired parallelism of a Job or JobSet."""
+    spec = controller.get("spec") or {}
+    meta = controller.get("metadata") or {}
+    if controller.get("kind") == "JobSet":
+        job_templates = [
+            (job.get("name") or "job", (job.get("template") or {}).get("spec") or {},
+             job.get("replicas", 1))
+            for job in spec.get("replicatedJobs") or []
+        ]
+    else:
+        job_templates = [("job", spec, 1)]
+
+    blueprints = []
+    for role, job_spec, replicas in job_templates:
+        template = job_spec.get("template") or {}
+        template_meta = template.get("metadata") or {}
+        labels = {
+            **(meta.get("labels") or {}),
+            **(template_meta.get("labels") or {}),
+            "kube-sim.io/workload-id": workload_id,
+        }
+        parsed = parse_k8s_pod({
+            "metadata": {
+                "name": f"{workload_id}:{role}",
+                "namespace": meta.get("namespace"),
+                "creationTimestamp": meta.get("creationTimestamp"),
+                "labels": labels,
+                "annotations": template_meta.get("annotations"),
+            },
+            "spec": template.get("spec"),
+        })
+        if parsed is not None:
+            parsed.virtual = True
+            blueprints.append((parsed, replicas * (job_spec.get("parallelism") or 1)))
+    return blueprints

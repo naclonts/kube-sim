@@ -23,16 +23,16 @@ Phase 1 is split into **three isolated work packages**. Do **not** create or edi
 | **Repository Root** | `<repo-root>` (`$PWD`) |
 | **KWOK Binaries** | `./bin/kwokctl` & `./bin/kwok` (`v0.8.0`, `linux/amd64`) |
 | **KWOK Workdir (`KWOK_WORKDIR`)** | `./.kwok` (`$PWD/.kwok`) |
-| **Cluster Name** | `kube-sim` (`--runtime=binary`) |
-| **Default Kubeconfig Path** | `./.kwok/clusters/kube-sim/kubeconfig` |
+| **Cluster Name** | `kube-sim` (`--runtime=docker`) |
+| **Default Host Kubeconfig Path** | `./.kwok/clusters/kube-sim/kubeconfig.yaml` |
 | **Workload Namespace** | `kube-sim-workloads` |
 | **Seeder CLI Entrypoint** | `./scripts/seed.sh --preset <preset_id>` |
 | **Backend Server (`uvicorn`)** | `http://127.0.0.1:8765` |
 | **Frontend Dev Server (`vite`)** | `http://127.0.0.1:5173` (proxies `/api` -> `http://127.0.0.1:8765` and `/ws` -> `ws://127.0.0.1:8765`) |
 
 ### Sandbox & Loopback Execution Notes
-- Local Docker daemon is unavailable; **always use `kwokctl --runtime=binary`**.
-- Network-fetching steps (`scripts/install-kwok.sh`, initial `kwokctl create cluster --runtime=binary` fetching upstream K8s binaries into `.kwok/cache`, `uv sync`, `npm install`) and persistent host-loopback background processes (`kwokctl`, `uvicorn`, `vite`) must run with `BypassSandbox: true` when executed via agent tool calls so daemons persist across commands and share host `127.0.0.1`.
+- KWOK uses the local Docker daemon. The first startup requires access to pull the control-plane images.
+- The seeder and backend use `kubeconfig.yaml` on the host. KWOK mounts its separate `kubeconfig` into control-plane containers.
 
 ---
 
@@ -43,18 +43,18 @@ WP-A MUST provide executable (`chmod +x`) scripts:
 1. `./scripts/install-kwok.sh`: Idempotently downloads `kwokctl-linux-amd64` and `kwok-linux-amd64` (`v0.8.0`) from `https://github.com/kubernetes-sigs/kwok/releases/download/v0.8.0/...` into `./bin/kwokctl` and `./bin/kwok`.
 2. `./scripts/cluster.sh <up|down|status|kubeconfig>`:
    - Sets `export KWOK_WORKDIR="${REPO_ROOT}/.kwok"` and `export PATH="${REPO_ROOT}/bin:$PATH"`.
-   - `up`: Creates cluster `kube-sim` with `--runtime=binary --config="${REPO_ROOT}/infra/kwok/kwokctl-config.yaml"` if not already running, waits for `kube-apiserver` readiness, ensures namespace `kube-sim-workloads` exists, and prints kubeconfig location.
+   - `up` creates cluster `kube-sim` with `--runtime=docker` and the default profile, waits for the API server and installed scheduling APIs, and prints the host kubeconfig location. The default profile includes Kubernetes native gang scheduling, Kueue, and JobSet.
    - Tuned `infra/kwok/kwokctl-config.yaml`: Configure elevated QPS/burst on `kube-apiserver`, `kube-controller-manager`, `kube-scheduler`, and `kwok` (e.g., `--kube-api-qps=500`, `--kube-api-burst=1000` on scheduler/controller/kwok, and `--max-requests-inflight=1600 --max-mutating-requests-inflight=800` on `kube-apiserver`) so 500–5,000 nodes seed in seconds without client-side throttling.
-3. `./scripts/seed.sh --preset <preset_id>`:
-   - Runs the standalone Python seeder (`uv run --project "${REPO_ROOT}/scripts/seeder" ...`) against `KUBECONFIG` (defaulting to `./.kwok/clusters/kube-sim/kubeconfig`).
-   - Cleanly deletes existing Pods in `kube-sim-workloads` and reconciles/replaces simulated KWOK Nodes (`kwok.x-k8s.io/node=fake`), records the active preset on namespace `kube-sim-workloads` annotation `kube-sim.io/active-preset: "<preset_id>"`, seeds Nodes + `/status` capacities, and seeds Workloads.
+3. `./scripts/seed.sh --preset <preset_id> --strategy <kueue|k8s-native|raw> --scoring <spread|binpack>`
+   - Runs the standalone Python seeder against `KUBECONFIG`, defaulting to `./.kwok/clusters/kube-sim/kubeconfig.yaml`. The default strategy and scoring are Kueue and Spread.
+   - Replaces existing workload resources and simulated KWOK nodes, sets node capacity, and records the preset, strategy, and scoring as annotations on `kube-sim-workloads`.
 4. Root `Makefile` targets: `install-kwok`, `cluster-up`, `cluster-down`, `seed` (`PRESET ?= default-500`), `backend-dev`, `ui-dev`, `test`.
 
 ### 3.2 Required Scenario Presets
 | `preset_id` | Node Count | Topology (`Spines × Racks`) | Characteristics |
 | :--- | :--- | :--- | :--- |
 | `empty` | `0` | — | Starts with no simulated nodes or workloads. |
-| `default-500` | `500` | `4 Spines × 20 Racks` (5–8 nodes/rack) | Balanced fleet (`120` `h100-whole`, `100` `a100-whole`, `80` `a100-mig`, `80` `l40s-whole`, `60` `l4-shared`, `60` `cpu-standard`). ~1,100 Running pods across ~120 logical workloads, ~6 Pending gang-gated workloads (~28 pods), and ~24 Unschedulable workloads spanning **all 5 failure archetypes**. |
+| `default-500` | `500` | `4 Spines × 20 Racks` (5–8 nodes/rack) | Balanced fleet with whole, MIG, shared GPU, and CPU pools. Includes training gangs and workload examples for fragmentation, topology, host-resource stranding, and MIG mismatch. |
 | `fragmented-hotspot` | `500` | `4 Spines × 20 Racks` | Heavy post-churn GPU fragmentation (`1–2` free GPUs scattered across dozens of H100/A100 nodes), heavy CPU/RAM stranding on L40S nodes, high idle-hoarder ratio, and heavy multi-GPU queue pressure. |
 | `stress-2500` | `2500` | `8 Spines × 64 Racks` | Scale preset with 2,500 nodes across all 6 pools, ~4,500 Running pods (grouped into ~250 logical workloads) + ~40 Pending/Unschedulable workloads. |
 | `stress-5000` | `5000` | `10 Spines × 125 Racks` | Maximum UI & backend stress preset with 5,000 nodes, ~8,000 Running pods (grouped into ~350 logical workloads) + ~60 Pending/Unschedulable workloads. |
@@ -127,8 +127,8 @@ metadata:
 
 **Seeding Strategy for Speed + 100% Real `kube-scheduler` Behavior**:
 1. **Baseline Running Fleet**: Background already-running workloads may set `spec.nodeName` directly during bulk async creation so 5,000 nodes + 8,000 pods seed in `< 10s` with exact post-churn holes (e.g., leaving `1–2` free GPUs on many H100/A100 nodes, or `2+2` across dual NVLink domains, or CPU-heavy pods on L40S nodes leaving GPUs stranded). `kwok` automatically transitions bound pods to `Running`, and `kube-scheduler` tracks their consumed resources in `NodeInfo`.
-2. **Incoming Scheduled & Unschedulable Workloads**: Submit **without `spec.nodeName`** and **without `schedulingGates`** so the live `kube-scheduler` evaluates them, schedules those that fit, and stamps real `PodScheduled=False` (`reason: Unschedulable`, `message: "0/500 nodes are available: ..."`) on those blocked by GPU fragmentation, CPU/RAM stranding, MIG profile mismatch, or rack/spine affinity!
-3. **Gang-Held `Pending` Workloads**: Submit **without `spec.nodeName`** and **with** `spec.schedulingGates: [{"name": "kube-sim.io/gang-quorum"}]` when total cluster/spine free capacity cannot simultaneously satisfy all `gang-size` members (e.g. a `4 × 8-GPU` H100 gang when no spine has 4 completely empty H100 nodes), producing authentic Kubernetes `SchedulingGated` `Pending` pods.
+2. **Incoming workloads** arrive as controller resources. Their pods go through the live scheduler, which reports `PodScheduled=False` and details for unschedulable pods.
+3. **Strategy behavior** varies by admission mechanism. Native gang scheduling uses Kubernetes `PodGroup` quorum. Kueue uses three ClusterQueues in the `gpu-fleet` cohort and topology-aware admission for queued Jobs and JobSets. Raw scheduling lets each pod compete for capacity independently, so a gang can start partially and stall. All three strategies share the default cluster profile and offer Spread or Bin-Pack scoring.
 4. **Sub-Node NVLink Contiguity Workloads**: For a pod requiring a contiguous 4-GPU NVLink island (`kube-sim.io/nvlink-contiguous: "true"`) where A100 nodes only have split `2+2` free GPUs across islands, use a node label/selector or resource gate (e.g. `nodeSelector: {"kube-sim.io/free-nvlink4-island": "true"}` set `"false"` on split nodes) so `kube-scheduler` authentically marks the pod `Unschedulable` while total free GPUs on those nodes is still `4`!
 
 ---
@@ -136,7 +136,7 @@ metadata:
 ## 4. Backend Snapshot, Simulator & Diagnostics Contract (WP-B)
 
 ### 4.1 Core Responsibilities
-1. **Live K8s Sync**: Connect to `KUBECONFIG` (env `KUBECONFIG`, fallback `<repo-root>/.kwok/clusters/kube-sim/kubeconfig`). If kubeconfig is missing or apiserver is down/restarting, do NOT crash—stay healthy on `:8765` with `clusterConnected: false` and retry every `2s`, immediately syncing once the KWOK cluster comes up.
+1. **Live K8s Sync** connects through `KUBECONFIG` and defaults to `<repo-root>/.kwok/clusters/kube-sim/kubeconfig.yaml`. The backend stays available on `:8765` with `clusterConnected: false` while retrying an unavailable cluster.
 2. **Deterministic GPU/MIG/Shared Slot Mapper**:
    - Build each node's `gpuLines` from its labels, `status.capacity`, and `kube-sim.io/mig-layout` (or `time-slice-replicas`).
    - Map `Running` pods bound to that node (`spec.nodeName == node.name`) sorted by `(creationTimestamp, name)`:
@@ -151,7 +151,9 @@ metadata:
      - `cpu-etl`: `0` GPU, CPU `92% ± 5%` of pod CPU request, RAM `88% ± 4%` of pod RAM request.
 4. **Root-Cause Failure Classifier (for `Unschedulable` & `Pending` Workloads)**:
    Classify each non-Running workload into a canonical `FailureCategory` using live K8s Pod conditions + live node inventory:
-   - `"GANG_QUORUM_WAIT"`: Pod has `schedulingGates` (`reason == "SchedulingGated"`) or gang peers waiting for quorum.
+   - `"GANG_QUORUM_WAIT"` reports a native `PodGroup` waiting for quorum.
+   - `"QUOTA_QUEUED"` reports a Kueue workload waiting for quota or topology admission. The backend uses a pod template to support X-Ray before admission creates pods.
+   - `"PREEMPTED"` follows preemption reported by Kueue or Kubernetes scheduling state.
    - `"SCHEDULER_QUEUE"`: `Pending` without `PodScheduled=False` condition yet (in active scheduler queue).
    - `"NVLINK_DOMAIN_SPLIT"`: `Unschedulable` pod has `kube-sim.io/nvlink-contiguous == "true"` and nodes of matching SKU exist with `freeWholeGpus >= gpuRequest`, but no contiguous single NVLink island has `>= gpuRequest` free slots.
    - `"STRANDED_BY_CPU"`: Matching-SKU nodes exist with `freeGpu >= gpuRequest`, all failing due to insufficient free CPU (`freeCpuCores < podCpuRequest`).
@@ -165,7 +167,9 @@ metadata:
 - `GET /api/health` -> `HealthResponse`
 - `GET /api/snapshot` -> `ClusterSnapshot` (enable FastAPI `GZipMiddleware(minimum_size=1000)`)
 - `GET /api/scenarios` -> `ScenariosResponse`
-- `POST /api/scenarios/{preset_id}/apply` -> Validates `preset_id in {"empty", "default-500", "fragmented-hotspot", "stress-2500", "stress-5000"}`, spawns `<repo-root>/scripts/seed.sh --preset <preset_id>` asynchronously if not already seeding, broadcasts `seeding_status` on WebSocket, and triggers a fresh `snapshot` broadcast when complete.
+- `POST /api/scenarios/{preset_id}/apply` accepts optional `strategy` and `scoringProfile` options, starts the seeder asynchronously, and streams progress and refreshed state over WebSocket.
+- `POST /api/workloads/preview` renders Add Workload form values as Kubernetes YAML. `POST /api/workloads` accepts those values or an edited draft, validates and creates a simulator workload in `kube-sim-workloads`, and returns its workload ID.
+- `DELETE /api/workloads/{workload_id}` evicts a workload by deleting its controller or ownerless pods and returns an updated snapshot.
 - `POST /api/nodes` with `{name, type}` creates a simulated node. `DELETE /api/nodes/{name}` removes a simulated node and its bound simulator pods. Both return a `ClusterSnapshot`.
 - `GET /api/scenarios/export` returns a versioned JSON scenario with simulated nodes and workload pods. `POST /api/scenarios/import` restores a scenario and returns a `ClusterSnapshot`. The simulator recomputes utilization after restoring the topology.
 - `GET /api/yaml/node/{node_name}`, `GET /api/yaml/pod/{pod_name}`, `GET /api/yaml/workload/{workload_id}` (all take `?include_managed_fields=false`) -> `YamlManifestResponse { kind: "Node"|"Pod"|"Workload", name, namespace|null, yaml, highlights[] }`. Node/Pod return the raw K8s manifest (`managedFields` stripped by default). Workload returns multi-doc YAML containing only real K8s manifests: any resolved `ownerReferences` controllers (e.g., `Deployment`, `ReplicaSet`, `Job`) followed by every constituent `Pod`. `highlights` lists present sections (`spec.taints`, `spec.tolerations`, `spec.affinity`, `status.allocatable`, ...) so the UI can offer jump links. `WorkloadItem.pods` is uncapped (every pod of the workload). 404 on unknown IDs.

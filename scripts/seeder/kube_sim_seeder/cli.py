@@ -5,6 +5,7 @@ import asyncio
 import os
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,15 @@ from kube_sim_seeder.scenarios import (
     NodeSpecPlan,
     generate_scenario,
 )
+from kube_sim_seeder.strategies import STRATEGIES
+from kube_sim_seeder.strategies.common import COMPARISON_WORKLOAD, SCHEDULERS, WORKLOAD_ID, configure_pod
+from kube_sim_seeder.strategies.k8s_native import NATIVE_API
+from kube_sim_seeder.strategies.kueue import JOBSET_API, KUEUE_API
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_KUBECONFIG = str(REPO_ROOT / ".kwok" / "clusters" / "kube-sim" / "kubeconfig.yaml")
+PODS_PATH = f"/api/v1/namespaces/{WORKLOAD_NAMESPACE}/pods"
+MANAGED_SELECTOR = "kube-sim.io%2Fmanaged%3Dtrue"
 
 
 def _build_node_status_patch(node: NodeSpecPlan, idx: int, now_iso: str) -> dict[str, Any]:
@@ -138,15 +145,68 @@ async def _verify_and_repair_node_statuses(
         await asyncio.sleep(0.25)
 
 
-async def run_seed(preset_id: str, kubeconfig_path: str, concurrency: int) -> None:
+async def _clean_workloads(client: AsyncK8sClient) -> None:
+    namespace = WORKLOAD_NAMESPACE
+    await client.delete_collection(
+        f"/apis/{JOBSET_API}/namespaces/{namespace}/jobsets", selector=MANAGED_SELECTOR
+    )
+    await asyncio.gather(*(
+        client.delete_collection(path, selector=MANAGED_SELECTOR)
+        for path in (
+            f"/apis/batch/v1/namespaces/{namespace}/jobs",
+            f"/apis/apps/v1/namespaces/{namespace}/deployments",
+        )
+    ))
+    await client.wipe_workload_pods(namespace)
+    await asyncio.gather(
+        client.delete_collection(f"/apis/{KUEUE_API}/namespaces/{namespace}/workloads"),
+        client.delete_collection(f"/apis/{NATIVE_API}/namespaces/{namespace}/workloads",
+                                 selector=MANAGED_SELECTOR),
+        client.delete_collection(f"/apis/{NATIVE_API}/namespaces/{namespace}/podgroups",
+                                 selector=MANAGED_SELECTOR),
+    )
+    for path in (
+        f"/apis/{KUEUE_API}/namespaces/{namespace}/localqueues",
+        f"/apis/{KUEUE_API}/clusterqueues",
+        f"/apis/{KUEUE_API}/resourceflavors",
+        f"/apis/{KUEUE_API}/topologies",
+    ):
+        await client.delete_collection(path, selector=MANAGED_SELECTOR)
+
+
+async def _wait_for_bound_pods(
+    client: AsyncK8sClient, expected: Counter[str], *, required: bool = True,
+) -> list[dict[str, Any]]:
+    for _ in range(100 if required else 20):
+        response = await client.request("GET", PODS_PATH)
+        pods = response.get("items", [])
+        bound = Counter(
+            pod["metadata"].get("labels", {}).get(WORKLOAD_ID)
+            for pod in pods if pod.get("spec", {}).get("nodeName")
+            and not pod["metadata"].get("deletionTimestamp")
+        )
+        if all(bound[workload_id] >= count for workload_id, count in expected.items()):
+            return pods
+        await asyncio.sleep(0.25)
+    if required:
+        missing = dict(expected - bound)
+        raise RuntimeError(f"kube-scheduler did not bind the expected incoming pods: {missing}")
+    return pods
+
+
+async def run_seed(
+    preset_id: str, kubeconfig_path: str, concurrency: int,
+    strategy_id: str = "kueue", scoring: str = "spread",
+) -> None:
     t0 = time.perf_counter()
     print(f"[seeder] Generating blueprint for preset '{preset_id}'...")
     plan = generate_scenario(preset_id)
+    strategy = STRATEGIES[strategy_id]
 
     async with AsyncK8sClient(kubeconfig_path=kubeconfig_path, concurrency=concurrency) as client:
         t_clean = time.perf_counter()
-        await client.ensure_namespace(WORKLOAD_NAMESPACE, preset_id)
-        await client.wipe_workload_pods(WORKLOAD_NAMESPACE)
+        await client.ensure_namespace(WORKLOAD_NAMESPACE)
+        await _clean_workloads(client)
         await client.wipe_fake_nodes()
         print(f"[seeder] Cleaned existing cluster state in {time.perf_counter() - t_clean:.2f}s")
 
@@ -168,11 +228,13 @@ async def run_seed(preset_id: str, kubeconfig_path: str, concurrency: int) -> No
 
         # 2. Seed Baseline Sculpted Running Pods
         t_base = time.perf_counter()
+        for pod in plan.baseline_running_pods:
+            configure_pod(pod, strategy_id, scoring)
         await asyncio.gather(
             *[
                 client.request(
                     "POST",
-                    f"/api/v1/namespaces/{WORKLOAD_NAMESPACE}/pods",
+                    PODS_PATH,
                     body=pod,
                 )
                 for pod in plan.baseline_running_pods
@@ -188,33 +250,12 @@ async def run_seed(preset_id: str, kubeconfig_path: str, concurrency: int) -> No
 
         # 3. Submit Incoming Running Workloads (scheduled live by kube-scheduler!)
         t_sched = time.perf_counter()
-        await asyncio.gather(
-            *[
-                client.request(
-                    "POST",
-                    f"/api/v1/namespaces/{WORKLOAD_NAMESPACE}/pods",
-                    body=pod,
-                )
-                for pod in plan.scheduled_running_pods
-            ]
+        await strategy.submit_workloads(
+            client, WORKLOAD_NAMESPACE, plan.scheduled_running_pods, scoring, incoming=True
         )
-
-        sched_names = {p["metadata"]["name"] for p in plan.scheduled_running_pods}
-        for _ in range(60):
-            resp = await client.request("GET", f"/api/v1/namespaces/{WORKLOAD_NAMESPACE}/pods")
-            bound = sum(
-                1
-                for item in resp.get("items", [])
-                if item["metadata"]["name"] in sched_names and item.get("spec", {}).get("nodeName")
-            )
-            if bound == len(sched_names):
-                break
-            await asyncio.sleep(0.15)
-        else:
-            raise RuntimeError(
-                f"Expected kube-scheduler to bind all {len(sched_names)} incoming Running pods, "
-                f"only {bound} bound"
-            )
+        bound_pods = await _wait_for_bound_pods(client, Counter(
+            pod["metadata"]["labels"][WORKLOAD_ID] for pod in plan.scheduled_running_pods
+        ))
 
         # Mark filled island nodes as no longer having a free 4-GPU island
         if plan.post_schedule_false_island_nodes:
@@ -234,66 +275,27 @@ async def run_seed(preset_id: str, kubeconfig_path: str, concurrency: int) -> No
                 ]
             )
         print(
-            f"[seeder] kube-scheduler bound {len(sched_names)} live incoming workloads "
+            f"[seeder] kube-scheduler bound {len(plan.scheduled_running_pods)} incoming pods "
             f"in {time.perf_counter() - t_sched:.2f}s"
         )
 
-        # 4. Submit Gang-Gated Pending + Live kube-scheduler Unschedulable Workloads
+        # 4. Submit the remaining workloads through the selected admission policy.
         t_queue = time.perf_counter()
+        await strategy.setup_cluster_objects(client, plan, WORKLOAD_NAMESPACE, bound_pods)
         queue_pods = plan.pending_gang_pods + plan.unschedulable_pods
-        await asyncio.gather(
-            *[
-                client.request(
-                    "POST",
-                    f"/api/v1/namespaces/{WORKLOAD_NAMESPACE}/pods",
-                    body=pod,
-                )
-                for pod in queue_pods
+        if strategy_id == "raw" and preset_id == "fragmented-hotspot":
+            # Let the comparison gang claim the two open nodes before its competitors.
+            comparison = [
+                pod for pod in queue_pods if pod["metadata"]["labels"][WORKLOAD_ID] == COMPARISON_WORKLOAD
             ]
-        )
-
-        expected_running = len(plan.baseline_running_pods) + len(plan.scheduled_running_pods)
-        expected_gated = len(plan.pending_gang_pods)
-        expected_unsched = len(plan.unschedulable_pods)
-
-        running_cnt = 0
-        gated_cnt = 0
-        unsched_cnt = 0
-        for _ in range(80):
-            resp = await client.request("GET", f"/api/v1/namespaces/{WORKLOAD_NAMESPACE}/pods")
-            running_cnt = 0
-            gated_cnt = 0
-            unsched_cnt = 0
-            for item in resp.get("items", []):
-                phase = item.get("status", {}).get("phase", "")
-                if phase == "Running":
-                    running_cnt += 1
-                    continue
-                conds = item.get("status", {}).get("conditions") or []
-                gates = item.get("spec", {}).get("schedulingGates") or []
-                if gates or any(c.get("reason") == "SchedulingGated" for c in conds):
-                    gated_cnt += 1
-                elif any(
-                    c.get("type") == "PodScheduled"
-                    and c.get("status") == "False"
-                    and c.get("reason") == "Unschedulable"
-                    for c in conds
-                ):
-                    unsched_cnt += 1
-
-            if (
-                running_cnt == expected_running
-                and gated_cnt == expected_gated
-                and unsched_cnt == expected_unsched
-            ):
-                break
-            await asyncio.sleep(0.2)
-
+            await strategy.submit_workloads(client, WORKLOAD_NAMESPACE, comparison, scoring)
+            await _wait_for_bound_pods(client, Counter({COMPARISON_WORKLOAD: 2}), required=False)
+            queue_pods = [
+                pod for pod in queue_pods if pod["metadata"]["labels"][WORKLOAD_ID] != COMPARISON_WORKLOAD
+            ]
+        await strategy.submit_workloads(client, WORKLOAD_NAMESPACE, queue_pods, scoring)
         print(
-            f"[seeder] Reconciled pod states in {time.perf_counter() - t_queue:.2f}s: "
-            f"Running={running_cnt}/{expected_running}, "
-            f"SchedulingGated={gated_cnt}/{expected_gated}, "
-            f"Unschedulable={unsched_cnt}/{expected_unsched}"
+            f"[seeder] Submitted {strategy_id} workloads in {time.perf_counter() - t_queue:.2f}s"
         )
 
         # Record final seed metadata on namespace
@@ -304,6 +306,8 @@ async def run_seed(preset_id: str, kubeconfig_path: str, concurrency: int) -> No
                 "metadata": {
                     "annotations": {
                         "kube-sim.io/active-preset": preset_id,
+                        "kube-sim.io/active-strategy": strategy_id,
+                        "kube-sim.io/scoring-profile": scoring,
                         "kube-sim.io/seeded-at": datetime.now(timezone.utc).isoformat(),
                     }
                 }
@@ -313,13 +317,19 @@ async def run_seed(preset_id: str, kubeconfig_path: str, concurrency: int) -> No
 
     total_elapsed = time.perf_counter() - t0
     print(
-        f"[seeder] DONE preset='{preset_id}' nodes={len(plan.nodes)} "
-        f"pods={running_cnt + gated_cnt + unsched_cnt} elapsed={total_elapsed:.2f}s"
+        f"[seeder] DONE preset='{preset_id}' strategy={strategy_id} scoring={scoring} "
+        f"nodes={len(plan.nodes)} elapsed={total_elapsed:.2f}s"
     )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Seed kube-sim KWOK cluster scenarios")
+    parser.add_argument(
+        "--strategy", choices=STRATEGIES, default="kueue", help="Workload admission strategy",
+    )
+    parser.add_argument(
+        "--scoring", choices=SCHEDULERS, default="spread", help="Scheduler node scoring profile",
+    )
     parser.add_argument(
         "--preset",
         required=True,
@@ -338,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Max concurrent K8s REST requests",
     )
     args = parser.parse_args(argv)
-    asyncio.run(run_seed(args.preset, args.kubeconfig, args.concurrency))
+    asyncio.run(run_seed(args.preset, args.kubeconfig, args.concurrency, args.strategy, args.scoring))
     return 0
 
 

@@ -24,6 +24,8 @@ import {
   NODE_FIT_META,
   shortSkuLabel,
 } from "../utils/format";
+import { EvictWorkloadButton, KueueQuotaStrip, WorkloadSchedulingBadges } from "./WorkloadScheduling";
+import { AddWorkload } from "./AddWorkload";
 
 export function WorkloadsPanel() {
   const workloads = useClusterStore((s) => s.workloads);
@@ -135,10 +137,10 @@ export function WorkloadsPanel() {
               Workloads &amp; X-Ray Diagnostics
             </h2>
           </div>
-          <span className="font-mono text-[10px] text-slate-400">
-            Click workload to X-Ray
-          </span>
+          <AddWorkload />
         </div>
+
+        <KueueQuotaStrip />
 
         {/* Phase Tabs: All Blocked | Unschedulable | Pending (Gang) | Running */}
         <div className="grid grid-cols-5 gap-1 rounded-lg border border-slate-800 bg-panel-950 p-0.5 font-mono text-[10px]">
@@ -455,6 +457,7 @@ function WorkloadCard({
             <span className="text-slate-500">
               {formatWaitDuration(nowMs, workload.createdAtEpochMs)}
             </span>
+            <WorkloadSchedulingBadges workload={workload} />
           </div>
         </div>
 
@@ -474,6 +477,7 @@ function WorkloadCard({
           >
             {"{ }"} YAML
           </button>
+          <EvictWorkloadButton workload={workload} />
         </div>
       </div>
 
@@ -514,7 +518,7 @@ function WorkloadCard({
           <div className="flex items-center justify-between text-[10px]">
             <span className="inline-flex items-center gap-1 text-slate-300">
               <Users className="h-3 w-3 text-cyan-400" />
-              {workload.isGang
+              {workload.isGang && workload.schedulerStrategy !== "raw"
                 ? `Gang Quorum (${workload.gangId ?? "all-or-nothing"})`
                 : "Pod Replicas"}
             </span>
@@ -525,7 +529,7 @@ function WorkloadCard({
               /{workload.totalPods} ready
               {workload.pendingPods > 0 && (
                 <span className="text-cyan-300 ml-1">
-                  ({workload.pendingPods} gated)
+                  ({workload.pendingPods} pending)
                 </span>
               )}
               {workload.unschedulablePods > 0 && (

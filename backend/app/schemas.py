@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 GpuMode = Literal["whole", "mig", "time-sliced", "none"]
 WorkloadPhase = Literal["Running", "Pending", "Unschedulable"]
+SchedulingStrategyId = Literal["kueue", "k8s-native", "raw"]
+ScoringProfileId = Literal["spread", "binpack"]
+ControllerKind = Literal["Pod", "Job", "JobSet", "Deployment"]
 
 FailureCategory = Literal[
     "NONE",
@@ -20,6 +23,8 @@ FailureCategory = Literal[
     "INSUFFICIENT_TOTAL_GPU",
     "GANG_QUORUM_WAIT",
     "SCHEDULER_QUEUE",
+    "QUOTA_QUEUED",
+    "PREEMPTED",
 ]
 
 NodeFitCode = Literal[
@@ -117,6 +122,10 @@ class WorkloadItem(WireModel):
     phase: WorkloadPhase
     failureCategory: FailureCategory
     schedulerMessage: str | None
+    controllerKind: ControllerKind = "Pod"
+    schedulerStrategy: SchedulingStrategyId = "kueue"
+    queueName: str | None = None
+    admissionStatus: str | None = None
 
     # Gang / Replica Metadata
     isGang: bool
@@ -186,15 +195,36 @@ class ClusterMetrics(WireModel):
     skuBreakdown: list[SkuBreakdown]
 
 
+class SchedulingStrategyInfo(WireModel):
+    strategyId: SchedulingStrategyId
+    title: str
+    description: str
+
+
+class QueueSummary(WireModel):
+    name: str
+    localQueueName: str
+    cohort: str | None
+    pendingWorkloads: int
+    admittedWorkloads: int
+    quotaGpuAllocated: float
+    quotaGpuNominal: float
+    borrowedGpu: float
+
+
 class ClusterSnapshot(WireModel):
     seq: int
     timestampMs: int
     clusterConnected: bool
     activePreset: str | None
+    activeStrategy: SchedulingStrategyId = "kueue"
+    scoringProfile: ScoringProfileId = "spread"
+    strategies: list[SchedulingStrategyInfo] = Field(default_factory=list)
     seedingInProgress: bool
     metrics: ClusterMetrics
     nodes: list[NodeSnapshot]
     workloads: list[WorkloadItem]
+    queues: list[QueueSummary] = Field(default_factory=list)
 
 
 class SnapshotWsMessage(WireModel):
@@ -208,6 +238,8 @@ class TickWsMessage(WireModel):
     timestampMs: int
     clusterConnected: bool
     activePreset: str | None
+    activeStrategy: SchedulingStrategyId = "kueue"
+    scoringProfile: ScoringProfileId = "spread"
     seedingInProgress: bool
     metrics: ClusterMetrics
     nodeUtils: list[NodeUtilTuple]
@@ -217,6 +249,8 @@ class SeedingStatusWsMessage(WireModel):
     type: Literal["seeding_status"] = "seeding_status"
     seedingInProgress: bool
     presetId: str | None
+    strategyId: SchedulingStrategyId | None = None
+    scoringProfile: ScoringProfileId | None = None
     message: str
 
 
@@ -230,8 +264,16 @@ class ScenarioPresetInfo(WireModel):
 class ScenariosResponse(WireModel):
     presets: list[ScenarioPresetInfo]
     activePreset: str | None
+    activeStrategy: SchedulingStrategyId = "kueue"
+    scoringProfile: ScoringProfileId = "spread"
+    strategies: list[SchedulingStrategyInfo] = Field(default_factory=list)
     seedingInProgress: bool
     lastSeedError: str | None
+
+
+class ScenarioApplyRequest(WireModel):
+    strategy: SchedulingStrategyId | None = None
+    scoringProfile: ScoringProfileId | None = None
 
 
 class ScenarioApplyResponse(WireModel):
@@ -239,6 +281,46 @@ class ScenarioApplyResponse(WireModel):
     presetId: str
     seedingInProgress: bool
     message: str
+
+
+WorkloadGpuResource = Literal[
+    "nvidia.com/gpu", "nvidia.com/gpu.shared", "nvidia.com/mig-1g.10gb",
+    "nvidia.com/mig-2g.20gb", "nvidia.com/mig-3g.40gb", "nvidia.com/mig-7g.80gb",
+]
+
+
+class WorkloadForm(WireModel):
+    kind: Literal["Job", "Deployment", "JobSet"]
+    name: str = Field(max_length=45, pattern=r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+    replicas: int = Field(ge=1, le=32)
+    gpuResource: WorkloadGpuResource | None
+    gpusPerReplica: int = Field(ge=0, le=8)
+
+    @model_validator(mode="after")
+    def validate_gpu_count(self) -> WorkloadForm:
+        if bool(self.gpuResource) != bool(self.gpusPerReplica):
+            raise ValueError("Choose a GPU resource and count, or use CPU only")
+        return self
+
+
+class WorkloadCreateRequest(WireModel):
+    form: WorkloadForm | None = None
+    yaml: str | None = Field(default=None, max_length=32768)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> WorkloadCreateRequest:
+        if (self.form is None) == (self.yaml is None):
+            raise ValueError("Provide either a workload form or YAML")
+        return self
+
+
+class WorkloadPreview(WireModel):
+    yaml: str
+    form: WorkloadForm | None
+
+
+class WorkloadCreated(WireModel):
+    workloadId: str
 
 
 class ScenarioNodeCreate(WireModel):

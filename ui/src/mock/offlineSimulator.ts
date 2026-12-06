@@ -8,11 +8,126 @@ import type {
   NodeSnapshot,
   NodeType,
   NodeUtilTuple,
+  QueueSummary,
+  SchedulingStrategyId,
+  SchedulingStrategyInfo,
   ScenarioPresetInfo,
+  ScoringProfileId,
   SkuBreakdown,
   WorkloadDiagnosis,
   WorkloadItem,
 } from "../types/cluster";
+
+export const OFFLINE_STRATEGIES: SchedulingStrategyInfo[] = [
+  { strategyId: "kueue", title: "Kueue", description: "Cohort quotas and topology-aware admission." },
+  { strategyId: "k8s-native", title: "K8s Native Gang", description: "All-or-nothing PodGroup scheduling." },
+  { strategyId: "raw", title: "Raw Scheduler", description: "Independent scheduling for each pod." },
+];
+
+type OfflineWorkload = Omit<
+  WorkloadItem,
+  "controllerKind" | "schedulerStrategy" | "queueName" | "admissionStatus"
+>;
+
+export function describeOfflineWorkload(
+  workload: OfflineWorkload,
+  strategy: SchedulingStrategyId
+): WorkloadItem {
+  const training = workload.workloadType === "pretraining" || workload.workloadType === "finetuning";
+  const opportunistic = workload.utilProfile === "idle-hoarder" || workload.priorityClass === "spot-opportunistic";
+  const waitingForGang = workload.failureCategory === "GANG_QUORUM_WAIT" ||
+    (workload.isGang && workload.runningPods > 0 && workload.unschedulablePods > 0);
+  const item: WorkloadItem = {
+    ...workload,
+    controllerKind: training ? "Job" : "Deployment",
+    schedulerStrategy: strategy,
+    queueName: null,
+    admissionStatus: null,
+  };
+
+  if (strategy === "raw") {
+    if (workload.failureCategory !== "GANG_QUORUM_WAIT") return item;
+    return {
+      ...item,
+      phase: "Unschedulable",
+      failureCategory: "INSUFFICIENT_TOTAL_GPU",
+      schedulerMessage: "Waiting for nodes with enough capacity for individual replicas.",
+      pendingPods: 0,
+      unschedulablePods: item.totalPods - item.runningPods,
+    };
+  }
+
+  if (strategy === "kueue") {
+    item.queueName = opportunistic ? "lq-opportunistic" : training ? "lq-training" : "lq-inference";
+    item.admissionStatus = workload.phase === "Running" ? "Admitted" : "PodsReadyWait";
+    if (workload.workloadId === "wl-gang-moe-64gpu-quorum") item.controllerKind = "JobSet";
+  } else if (item.isGang) {
+    item.admissionStatus = workload.phase === "Running" ? "GangScheduled" : "GangWaiting";
+  }
+
+  if (!waitingForGang) return item;
+  return {
+    ...item,
+    phase: "Pending",
+    failureCategory: strategy === "kueue" ? "QUOTA_QUEUED" : "GANG_QUORUM_WAIT",
+    schedulerMessage: strategy === "kueue"
+      ? "Kueue is waiting for quota and topology capacity for the entire workload."
+      : "The PodGroup is waiting for enough nodes to schedule the entire gang.",
+    admissionStatus: strategy === "kueue" ? "QuotaQueued" : "GangWaiting",
+    runningPods: 0,
+    pendingPods: item.totalPods,
+    unschedulablePods: 0,
+    pods: [],
+  };
+}
+
+export function summarizeOfflineQueues(
+  nodes: NodeSnapshot[],
+  workloads: WorkloadItem[],
+  strategy: SchedulingStrategyId
+): QueueSummary[] {
+  if (strategy !== "kueue") return [];
+  const admitted = new Map(workloads.filter((workload) => workload.queueName &&
+    ["Admitted", "PodsReadyWait"].includes(workload.admissionStatus ?? ""))
+    .map((workload) => [workload.workloadId, workload.queueName]));
+  const allocatedByQueue = new Map<string, number>();
+  let capacity = 0;
+  for (const node of nodes) {
+    for (const line of node.gpuLines) {
+      const queue = line.workloadId && admitted.get(line.workloadId);
+      if (line.allocated && !queue) continue;
+      capacity += line.gpuEquivalent;
+      if (line.allocated && queue) {
+        allocatedByQueue.set(queue, (allocatedByQueue.get(queue) ?? 0) + line.gpuEquivalent);
+      }
+    }
+  }
+
+  const trainingQuota = Math.floor(capacity * 0.6);
+  const inferenceQuota = Math.floor(capacity * 0.3);
+  return ([
+    ["training", trainingQuota],
+    ["inference", inferenceQuota],
+    ["opportunistic", capacity - trainingQuota - inferenceQuota],
+  ] as const).map(([queue, quota]) => {
+    const localQueueName = `lq-${queue}`;
+    const matching = workloads.filter((workload) => workload.queueName === localQueueName);
+    const countAdmitted = matching.filter((workload) => admitted.has(workload.workloadId)).length;
+    const allocated = allocatedByQueue.get(localQueueName) ?? 0;
+    return {
+      name: `cq-${queue}`,
+      localQueueName,
+      cohort: "gpu-fleet",
+      pendingWorkloads: matching.length - countAdmitted,
+      admittedWorkloads: countAdmitted,
+      quotaGpuAllocated: roundGpu(allocated),
+      quotaGpuNominal: roundGpu(quota),
+      borrowedGpu: roundGpu(Math.max(0, allocated - quota)),
+    };
+  });
+}
+
+const roundGpu = (value: number): number => Math.round(value * 100) / 100;
 
 export const OFFLINE_PRESETS: ScenarioPresetInfo[] = [
   {
@@ -608,7 +723,159 @@ export function createOfflineNode(name: string, type: NodeType): NodeSnapshot {
   return buildOfflineNode(name, type, "spine-00", "rack-s00-r00");
 }
 
-export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
+function updateOfflineNode(
+  node: NodeSnapshot,
+  gpuLines: GpuLine[],
+  cpuDelta: number,
+  ramDelta: number,
+  podDelta: number
+): NodeSnapshot {
+  const allocated = gpuLines.filter((line) => line.allocated);
+  const allocatedGpuEquivalents = allocated.reduce((sum, line) => sum + line.gpuEquivalent, 0);
+  const freeGpuEquivalents = roundGpu(node.totalGpuEquivalents - allocatedGpuEquivalents);
+  const freeWholeGpus = gpuLines.filter((line) => !line.allocated && line.profile === "whole").length;
+  const cpuAllocatedCores = Math.max(0, node.cpuAllocatedCores + cpuDelta);
+  const ramAllocatedMiB = Math.max(0, node.ramAllocatedMiB + ramDelta);
+  const isStrandedByCpuOrRam = freeGpuEquivalents > 0 &&
+    (node.cpuCapacityCores - cpuAllocatedCores < 4 || node.ramCapacityMiB - ramAllocatedMiB < 16 * 1024);
+  const capacity = node.totalGpuEquivalents || 1;
+  return {
+    ...node,
+    gpuLines,
+    allocatedGpuEquivalents: roundGpu(allocatedGpuEquivalents),
+    freeGpuEquivalents: Math.max(0, freeGpuEquivalents),
+    freeWholeGpus,
+    cpuAllocatedCores,
+    ramAllocatedMiB,
+    cpuUtilPct: roundGpu(74 * cpuAllocatedCores / Math.max(1, node.cpuCapacityCores)),
+    ramUtilPct: roundGpu(79 * ramAllocatedMiB / Math.max(1, node.ramCapacityMiB)),
+    avgGpuComputeUtilPct: roundGpu(allocated.reduce((sum, line) => sum + line.gpuEquivalent * line.computeUtilPct, 0) / capacity),
+    avgGpuVramUtilPct: roundGpu(allocated.reduce((sum, line) => sum + line.gpuEquivalent * line.vramUtilPct, 0) / capacity),
+    isIdleHoarded: allocated.some((line) => line.computeUtilPct < 15),
+    isFragmented: !isStrandedByCpuOrRam && freeWholeGpus > 0 &&
+      freeWholeGpus < node.physicalGpuCount && freeWholeGpus <= 4,
+    isStrandedByCpuOrRam,
+    podCount: Math.max(0, node.podCount + podDelta),
+  };
+}
+
+export function evictOfflineWorkload(nodes: NodeSnapshot[], workload: WorkloadItem): NodeSnapshot[] {
+  return nodes.map((node) => {
+    const podNames = new Set(workload.pods.filter((pod) => pod.nodeName === node.name).map((pod) => pod.name));
+    const released = node.gpuLines.filter((line) => line.workloadId === workload.workloadId);
+    for (const line of released) if (line.podName) podNames.add(line.podName);
+    if (!podNames.size && !released.length) return node;
+
+    const gpuLines = node.gpuLines.map((line) => line.workloadId === workload.workloadId
+      ? {
+          ...line, allocated: false, podName: null, workloadId: null, workloadType: null,
+          utilProfile: null, computeUtilPct: 0, vramAllocatedMiB: 0, vramUtilPct: 0,
+        }
+      : line);
+    return updateOfflineNode(node, gpuLines, -podNames.size * workload.perPodCpuCores,
+      -podNames.size * workload.perPodRamMiB, -podNames.size);
+  });
+}
+
+function placeOfflinePod(node: NodeSnapshot, workload: WorkloadItem, podName: string): NodeSnapshot {
+  const profile = workload.gpuResourceName === "nvidia.com/gpu.shared" ? "shared-1/4"
+    : workload.gpuResourceName.replace("nvidia.com/mig-", "");
+  const free = node.gpuLines.filter((line) => !line.allocated &&
+    line.profile === (profile === "nvidia.com/gpu" ? "whole" : profile));
+  const domain = free.find((candidate) => free.filter((line) => line.nvlinkDomainId === candidate.nvlinkDomainId)
+    .length >= workload.perPodGpuRequest)?.nvlinkDomainId;
+  const matchingLines = workload.nvlinkContiguous ? free.filter((line) => line.nvlinkDomainId === domain) : free;
+  const selected = new Set(matchingLines.slice(0, workload.perPodGpuRequest));
+  const targets = profileTargets(workload.utilProfile, 0, 1);
+  const gpuLines = node.gpuLines.map((line) => selected.has(line) ? {
+    ...line,
+    allocated: true,
+    podName,
+    workloadId: workload.workloadId,
+    workloadType: workload.workloadType,
+    utilProfile: workload.utilProfile,
+    computeUtilPct: targets.compute,
+    vramAllocatedMiB: line.vramCapacityMiB,
+    vramUtilPct: targets.vram,
+  } : line);
+  return updateOfflineNode(node, gpuLines, workload.perPodCpuCores, workload.perPodRamMiB, 1);
+}
+
+export function reconcileOfflineGangs(
+  nodes: NodeSnapshot[],
+  workloads: WorkloadItem[],
+  scoringProfile: ScoringProfileId
+): { nodes: NodeSnapshot[]; workloads: WorkloadItem[] } {
+  const updatedNodes = new Map(nodes.map((node) => [node.name, node]));
+  const updatedWorkloads = new Map<string, WorkloadItem>();
+  const priority = ["critical", "high", "normal", "spot-opportunistic"];
+  const pending = workloads.filter((workload) => workload.isGang && workload.phase !== "Running" &&
+    (workload.admissionStatus === "QuotaQueued" || workload.admissionStatus === "GangWaiting" ||
+      workload.schedulerStrategy === "raw")).sort((a, b) =>
+    priority.indexOf(a.priorityClass) - priority.indexOf(b.priorityClass) ||
+    a.createdAtEpochMs - b.createdAtEpochMs);
+
+  for (const workload of pending) {
+    const count = workload.totalPods - workload.runningPods;
+    const raw = workload.schedulerStrategy === "raw";
+    const fittingNodes = evaluateOfflineWorkloadDiagnosis([...updatedNodes.values()], workload)
+      .nodeEvaluations.filter((evaluation) => evaluation.fit);
+    const candidates = new Map<string, NodeSnapshot[]>();
+    for (const evaluation of fittingNodes) {
+      const domain = workload.requiredRackTopology ? evaluation.rack : "";
+      const group = candidates.get(domain) ?? [];
+      const node = updatedNodes.get(evaluation.nodeName);
+      if (node) group.push(node);
+      candidates.set(domain, group);
+    }
+
+    for (const group of candidates.values()) {
+      const placed = new Map<string, NodeSnapshot>();
+      const pods: WorkloadItem["pods"] = [];
+      for (let index = 0; index < count; index++) {
+        group.sort((a, b) => {
+          const difference = a.allocatedGpuEquivalents - b.allocatedGpuEquivalents;
+          return scoringProfile === "spread" ? difference : -difference;
+        });
+        const candidate = group[0];
+        if (!candidate) break;
+        const name = `${workload.workloadId}-${workload.runningPods + index}`;
+        const node = placeOfflinePod(candidate, workload, name);
+        placed.set(node.name, node);
+        pods.push({ name, phase: "Running", nodeName: node.name, schedulerMessage: null });
+        if (evaluateOfflineWorkloadDiagnosis([node], workload).fitNodeCount) group[0] = node;
+        else group.shift();
+      }
+
+      if (!pods.length || (!raw && pods.length !== count)) continue;
+      for (const [name, node] of placed) updatedNodes.set(name, node);
+      const allRunning = pods.length === count;
+      updatedWorkloads.set(workload.workloadId, {
+        ...workload,
+        phase: allRunning ? "Running" : "Unschedulable",
+        failureCategory: allRunning ? "NONE" : "INSUFFICIENT_TOTAL_GPU",
+        schedulerMessage: allRunning ? null : "Some replicas are running. The remaining replicas need more capacity.",
+        admissionStatus: raw ? null : workload.schedulerStrategy === "kueue" ? "Admitted" : "GangScheduled",
+        runningPods: workload.runningPods + pods.length,
+        pendingPods: 0,
+        unschedulablePods: count - pods.length,
+        pods: [...workload.pods.filter((pod) => pod.phase === "Running"), ...pods],
+      });
+      break;
+    }
+  }
+
+  return {
+    nodes: [...updatedNodes.values()],
+    workloads: workloads.map((workload) => updatedWorkloads.get(workload.workloadId) ?? workload),
+  };
+}
+
+export function generateOfflineSnapshot(
+  presetId: string,
+  activeStrategy: SchedulingStrategyId = "kueue",
+  scoringProfile: ScoringProfileId = "spread"
+): ClusterSnapshot {
   const nowMs = Date.now();
   if (presetId === "empty") {
     return {
@@ -616,10 +883,14 @@ export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
       timestampMs: nowMs,
       clusterConnected: false,
       activePreset: presetId,
+      activeStrategy,
+      scoringProfile,
+      strategies: OFFLINE_STRATEGIES,
       seedingInProgress: false,
       metrics: computeClusterMetricsFromNodes([], []),
       nodes: [],
       workloads: [],
+      queues: summarizeOfflineQueues([], [], activeStrategy),
     };
   }
   const isHotspot = presetId === "fragmented-hotspot";
@@ -690,7 +961,7 @@ export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
       a.name.localeCompare(b.name)
   );
 
-  const workloads: WorkloadItem[] = [
+  const examples: OfflineWorkload[] = [
     {
       workloadId: "wl-train-llama3-405b-01",
       workloadType: "pretraining",
@@ -853,8 +1124,7 @@ export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
       utilProfile: "compute-bound",
       phase: "Pending",
       failureCategory: "GANG_QUORUM_WAIT",
-      schedulerMessage:
-        "SchedulingGated: waiting on scheduling gate kube-sim.io/gang-quorum (needs 8× 8-GPU H100 hosts simultaneously; 3/8 available).",
+      schedulerMessage: null,
       isGang: true,
       gangId: "gang-moe-64gpu",
       totalPods: 8,
@@ -879,8 +1149,7 @@ export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
       utilProfile: "vram-heavy",
       phase: "Pending",
       failureCategory: "GANG_QUORUM_WAIT",
-      schedulerMessage:
-        "SchedulingGated: waiting on scheduling gate kube-sim.io/gang-quorum (6/8 gang pods have candidate slots, holding for all-or-nothing quorum).",
+      schedulerMessage: null,
       isGang: true,
       gangId: "gang-multimodal-32gpu",
       totalPods: 8,
@@ -950,6 +1219,7 @@ export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
     },
   ];
 
+  const workloads = examples.map((workload) => describeOfflineWorkload(workload, activeStrategy));
   const metrics = computeClusterMetricsFromNodes(nodes, workloads);
 
   return {
@@ -957,10 +1227,14 @@ export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
     timestampMs: nowMs,
     clusterConnected: false,
     activePreset: presetId,
+    activeStrategy,
+    scoringProfile,
+    strategies: OFFLINE_STRATEGIES,
     seedingInProgress: false,
     metrics,
     nodes,
     workloads,
+    queues: summarizeOfflineQueues(nodes, workloads, activeStrategy),
   };
 }
 
@@ -1109,7 +1383,7 @@ export function evaluateOfflineWorkloadDiagnosis(
     MIG_PROFILE_MISMATCH: `Zero free ${migProf || "MIG"} slices available despite free slices in other MIG profiles.`,
     TOPOLOGY_RACK_MISMATCH: `Single-rack / spine affinity (${workload.requiredSpine ?? "rack-locked"}) cannot co-locate all ${workload.totalPods} replicas.`,
     INSUFFICIENT_TOTAL_GPU: `Cluster-wide free capacity on target SKU is below total request.`,
-    GANG_QUORUM_WAIT: `All-or-nothing gang gate holding (${fitNodeCount}/${workload.totalPods} candidate hosts currently fit).`,
+    GANG_QUORUM_WAIT: `The PodGroup is waiting for its full gang (${fitNodeCount}/${workload.totalPods} candidate hosts currently fit).`,
     SCHEDULER_QUEUE: `Queued for scheduler evaluation (${fitNodeCount} candidate hosts fit).`,
     QUOTA_QUEUED: `Queued in Kueue ClusterQueue awaiting nominal/cohort quota or TAS topology block.`,
     PREEMPTED: `Workload was preempted to reclaim cohort/priority quota.`,
