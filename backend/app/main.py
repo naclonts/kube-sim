@@ -74,7 +74,7 @@ def create_app(state_manager: ClusterStateManager | None = None) -> FastAPI:
 
     @app.get("/api/snapshot", response_model=ClusterSnapshot)
     async def get_snapshot(request: Request) -> ClusterSnapshot:
-        return _mgr(request).get_snapshot()
+        return await _mgr(request).refresh_snapshot()
 
     @app.get("/api/scenarios", response_model=ScenariosResponse)
     async def get_scenarios(request: Request) -> ScenariosResponse:

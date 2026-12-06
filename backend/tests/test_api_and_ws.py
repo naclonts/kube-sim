@@ -413,3 +413,39 @@ async def test_suspended_kueue_jobset_appears_before_pods() -> None:
             assert yaml.safe_load(response.json()["yaml"])["spec"]["nodeLabels"] == {
                 "kube-sim.io/node-pool": "h100-whole",
             }
+
+
+@pytest.mark.parametrize("delete_during_list", [False, True])
+async def test_snapshot_refresh_drops_deleted_job(delete_during_list: bool) -> None:
+    from collections.abc import AsyncIterator
+
+    from httpx import ASGITransport, AsyncClient
+
+    from app.scheduling import RESOURCES
+
+    mgr = ClusterStateManager(enable_background_loops=False)
+    job = {"metadata": {"name": "deleted-job", "uid": "job-uid"}, "spec": {"suspend": True}}
+    mgr.load_raw_cluster_state({}, {}, scheduling_resources={"jobs": [job]})
+    assert [w.workloadId for w in mgr.get_snapshot().workloads] == ["deleted-job"]
+
+    class FakeClient:
+        async def request(self, method: str, path: str, **kwargs: object) -> None:
+            return None
+
+        async def watch_collection(self, path: str, rv: str) -> AsyncIterator[tuple[str, dict, str]]:
+            yield "DELETED", job, "102"
+            mgr._stop_event.set()
+
+        async def list_collection(self, path: str) -> tuple[list[dict], str]:
+            if path == RESOURCES["jobs"][0] and delete_during_list:
+                await mgr._watch_resource_loop(self, path, "101", target_store=mgr._scheduling_resources["jobs"])
+                return [job], "101"
+            return [], "102"
+
+    mgr._k8s_client = FakeClient()
+    app = create_app(mgr)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get("/api/snapshot")
+            response.raise_for_status()
+            assert response.json()["workloads"] == []

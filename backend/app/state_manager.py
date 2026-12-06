@@ -428,6 +428,8 @@ class ClusterStateManager:
             self._dirty_event.set()
 
     async def _refresh_live_scenario(self, client: AsyncK8sClient) -> None:
+        stores = [self._raw_nodes, self._raw_pods, *self._scheduling_resources.values()]
+        before = [store.copy() for store in stores]
         (nodes, pods), namespace, scheduling = await asyncio.gather(
             scenario_cluster.read_cluster(client),
             client.request("GET", scenario_cluster.NAMESPACE_PATH, allow_not_found=True),
@@ -436,14 +438,32 @@ class ClusterStateManager:
         )
         if client is not self._k8s_client:
             raise HTTPException(status_code=503, detail="KWOK cluster disconnected during the change")
-        for store, resources in ((self._raw_nodes, nodes), (self._raw_pods, pods)):
-            store.clear()
-            store.update(resource_store(resources))
-        for (name, (_, version, kind)), (items, _) in zip(RESOURCES.items(), scheduling):
-            store = self._scheduling_resources[name]
-            store.clear()
-            store.update(resource_store(items, api_version=version, kind=kind))
+        listed = [resource_store(nodes), resource_store(pods)]
+        listed.extend(
+            resource_store(items, api_version=version, kind=kind)
+            for (_, version, kind), (items, _) in zip(RESOURCES.values(), scheduling)
+        )
+        for store, original, fresh in zip(stores, before, listed):
+            # A watch event may have updated or deleted an object while LIST was in flight.
+            for name in original.keys() | fresh.keys():
+                if store.get(name) is original.get(name):
+                    if name in fresh:
+                        store[name] = fresh[name]
+                    else:
+                        store.pop(name, None)
         self._sync_namespace(namespace or {})
+
+    async def refresh_snapshot(self) -> ClusterSnapshot:
+        client = self._k8s_client
+        if client is None or self._seeding_in_progress or self._scenario_lock.locked():
+            return self.get_snapshot()
+        async with self._scenario_lock:
+            try:
+                await self._refresh_live_scenario(client)
+            except (HTTPError, HTTPException) as exc:
+                logger.debug("Could not refresh snapshot from Kubernetes: %s", exc)
+                return self.get_snapshot()
+            return await self._publish_scenario()
 
     async def _publish_scenario(self) -> ClusterSnapshot:
         self._compile_structural_state()
@@ -1165,6 +1185,7 @@ class ClusterStateManager:
                         if current is not None and object_meta(current).get("uid") == object_meta(obj).get("uid"):
                             del target_store[name]
                             self._dirty_event.set()
+                rv = ""
             except WatchExpiredError:
                 rv = ""
             except HTTPStatusError as exc:
