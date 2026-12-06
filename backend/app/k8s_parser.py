@@ -363,6 +363,31 @@ def _has_rack_pod_affinity(affinity: dict[str, Any]) -> bool:
     return False
 
 
+def _derive_workload_id(name: str, labels: dict[str, str], meta: dict[str, Any]) -> str:
+    """Resolve logical workload ID from explicit label, K8s controller ownerReferences, or pod name."""
+    explicit = labels.get("kube-sim.io/workload-id")
+    if explicit:
+        return explicit
+
+    owner_refs = [r for r in (meta.get("ownerReferences") or []) if isinstance(r, dict) and r.get("name")]
+    if owner_refs:
+        primary = next((r for r in owner_refs if r.get("controller") is True), owner_refs[0])
+        owner_name = str(primary["name"])
+        owner_kind = str(primary.get("kind") or "")
+        pod_hash = labels.get("pod-template-hash", "")
+        suffix = f"-{pod_hash}"
+        if (
+            owner_kind == "ReplicaSet"
+            and pod_hash
+            and owner_name.endswith(suffix)
+            and len(owner_name) > len(suffix)
+        ):
+            return owner_name[: -len(suffix)]
+        return owner_name
+
+    return name
+
+
 def parse_k8s_pod(raw: dict[str, Any]) -> ParsedPod | None:
     """Convert a raw Kubernetes Pod dict into a ParsedPod, or None if terminal/deleting."""
     meta = raw.get("metadata") or {}
@@ -383,7 +408,7 @@ def parse_k8s_pod(raw: dict[str, Any]) -> ParsedPod | None:
         str(k): str(v) for k, v in (meta.get("annotations") or {}).items()
     }
 
-    workload_id = labels.get("kube-sim.io/workload-id") or name
+    workload_id = _derive_workload_id(name, labels, meta)
     workload_type = labels.get("kube-sim.io/workload-type", "pretraining")
     priority_class = labels.get("kube-sim.io/priority-class", "normal")
 

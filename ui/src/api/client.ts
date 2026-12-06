@@ -2,6 +2,7 @@ import type {
   ClusterSnapshot,
   HealthResponse,
   NodeType,
+  ScenarioApplyRequest,
   ScenariosResponse,
   WorkloadDiagnosis,
   YamlKind,
@@ -30,6 +31,12 @@ export function createNode(name: string, type: NodeType): Promise<ClusterSnapsho
 
 export function deleteNode(name: string): Promise<ClusterSnapshot> {
   return scenarioRequest(`/api/nodes/${encodeURIComponent(name)}`, { method: "DELETE" });
+}
+
+export function deleteWorkload(workloadId: string): Promise<ClusterSnapshot> {
+  return scenarioRequest(`/api/workloads/${encodeURIComponent(workloadId)}`, {
+    method: "DELETE",
+  });
 }
 
 export function exportScenario(): Promise<unknown> {
@@ -74,16 +81,22 @@ export async function fetchScenarios(signal?: AbortSignal): Promise<ScenariosRes
   return (await res.json()) as ScenariosResponse;
 }
 
-export async function applyScenarioPreset(presetId: string): Promise<void> {
+export async function applyScenarioPreset(
+  presetId: string,
+  options?: ScenarioApplyRequest
+): Promise<void> {
   const encoded = encodeURIComponent(presetId);
+  const body = JSON.stringify(options ?? {});
   const res = await fetch(`/api/scenarios/${encoded}/apply`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    body,
   });
   if (res.status === 404 || res.status === 405) {
     const fallback = await fetch(`/api/scenarios/${encoded}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body,
     });
     if (!fallback.ok) {
       const text = await fallback.text().catch(() => "");

@@ -3,7 +3,10 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SEEDER_DIR="${REPO_ROOT}/scripts/seeder"
-DEFAULT_KUBECONFIG="${REPO_ROOT}/.kwok/clusters/kube-sim/kubeconfig"
+DEFAULT_KUBECONFIG="${REPO_ROOT}/.kwok/clusters/kube-sim/kubeconfig.yaml"
+if [[ ! -f "${DEFAULT_KUBECONFIG}" && -f "${REPO_ROOT}/.kwok/clusters/kube-sim/kubeconfig" ]]; then
+  DEFAULT_KUBECONFIG="${REPO_ROOT}/.kwok/clusters/kube-sim/kubeconfig"
+fi
 
 export KUBECONFIG="${KUBECONFIG:-${DEFAULT_KUBECONFIG}}"
 export UV_CACHE_DIR="${REPO_ROOT}/.cache/uv"

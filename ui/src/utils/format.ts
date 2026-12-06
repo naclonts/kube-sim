@@ -1,4 +1,13 @@
-import type { FailureCategory, GpuMode, NodeFitCode, NodeSnapshot } from "../types/cluster";
+import type {
+  ControllerKind,
+  FailureCategory,
+  GpuMode,
+  NodeFitCode,
+  NodeSnapshot,
+  SchedulingStrategyId,
+  ScoringProfileId,
+  WorkloadItem,
+} from "../types/cluster";
 
 export function shortSkuLabel(gpuProduct: string): string {
   switch (gpuProduct) {
@@ -181,7 +190,76 @@ export const FAILURE_CATEGORY_META: Record<FailureCategory, FailureMeta> = {
     barColor: "bg-sky-400",
     hex: "#38bdf8",
   },
+  QUOTA_QUEUED: {
+    label: "Kueue Quota / TAS Queue",
+    shortLabel: "Quota Queued",
+    badgeClass: "bg-indigo-500/15 text-indigo-300 border-indigo-500/35",
+    barColor: "bg-indigo-400",
+    hex: "#818cf8",
+  },
+  PREEMPTED: {
+    label: "Preempted / Evicted",
+    shortLabel: "Preempted",
+    badgeClass: "bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/35",
+    barColor: "bg-fuchsia-400",
+    hex: "#e879f9",
+  },
 };
+
+export const STRATEGY_META: Record<
+  SchedulingStrategyId,
+  { label: string; shortLabel: string; badgeClass: string }
+> = {
+  kueue: {
+    label: "Kueue (v0.18 + TAS)",
+    shortLabel: "Kueue + TAS",
+    badgeClass: "bg-indigo-500/15 text-indigo-200 border-indigo-400/40",
+  },
+  "k8s-native": {
+    label: "K8s Native Gang (v1.36)",
+    shortLabel: "K8s Native Gang",
+    badgeClass: "bg-cyan-500/15 text-cyan-200 border-cyan-400/40",
+  },
+  raw: {
+    label: "Raw Scheduler (No Gang)",
+    shortLabel: "Raw Scheduler",
+    badgeClass: "bg-amber-500/15 text-amber-200 border-amber-400/40",
+  },
+};
+
+export const SCORING_META: Record<
+  ScoringProfileId,
+  { label: string; badgeClass: string }
+> = {
+  spread: {
+    label: "Spread",
+    badgeClass: "bg-slate-800 text-slate-200 border-slate-700",
+  },
+  binpack: {
+    label: "Bin-Pack",
+    badgeClass: "bg-emerald-500/15 text-emerald-200 border-emerald-500/35",
+  },
+};
+
+export function controllerBadgeLabel(kind: ControllerKind): string | null {
+  switch (kind) {
+    case "Job":
+      return "Job";
+    case "JobSet":
+      return "JobSet";
+    case "Deployment":
+      return "Deploy";
+    default:
+      return null;
+  }
+}
+
+export function isPartialDeadlock(w: WorkloadItem): boolean {
+  return (
+    w.admissionStatus === "PartialAllocation" ||
+    (w.isGang && w.runningPods > 0 && w.unschedulablePods > 0)
+  );
+}
 
 export interface FitCodeMeta {
   label: string;

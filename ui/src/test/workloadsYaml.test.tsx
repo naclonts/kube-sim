@@ -62,7 +62,10 @@ describe("Workloads focus view & YAML inspector", () => {
       fireEvent.click(yamlButtons[0]);
     });
     expect(clusterStore.getState().yamlTarget).toEqual({ kind: "workload", name: target.workloadId });
-    expect(screen.getByText("Workload + Pods")).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: `YAML Inspector: ${target.workloadId}` });
+    expect(within(dialog).getByText("v1/Pod[]")).toBeInTheDocument();
+    expect(within(dialog).queryByText(/kube-sim\.io\/v1alpha1/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("spec.gangScheduling")).not.toBeInTheDocument();
     expect(screen.getAllByText("kind").length).toBeGreaterThan(0);
 
     // Pod YAML (last button in the first pod row)

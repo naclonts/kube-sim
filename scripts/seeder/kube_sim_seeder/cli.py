@@ -18,7 +18,7 @@ from kube_sim_seeder.scenarios import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_KUBECONFIG = str(REPO_ROOT / ".kwok" / "clusters" / "kube-sim" / "kubeconfig")
+DEFAULT_KUBECONFIG = str(REPO_ROOT / ".kwok" / "clusters" / "kube-sim" / "kubeconfig.yaml")
 
 
 def _build_node_status_patch(node: NodeSpecPlan, idx: int, now_iso: str) -> dict[str, Any]:
@@ -46,10 +46,10 @@ def _build_node_status_patch(node: NodeSpecPlan, idx: int, now_iso: str) -> dict
             "nodeInfo": {
                 "architecture": "amd64",
                 "operatingSystem": "linux",
-                "kubeletVersion": "kwok-v0.7.0",
-                "containerRuntimeVersion": "kwok-v0.7.0",
+                "kubeletVersion": "kwok-v0.8.0",
+                "containerRuntimeVersion": "kwok-v0.8.0",
                 "kernelVersion": "6.8.0-kwok",
-                "kubeProxyVersion": "kwok-v0.7.0",
+                "kubeProxyVersion": "kwok-v0.8.0",
             },
         }
     }

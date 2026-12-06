@@ -12,6 +12,8 @@ from app.schemas import WorkloadItem, YamlManifestResponse
 _HIGHLIGHT_PATHS = [
     "metadata.labels",
     "metadata.annotations",
+    "spec.replicas",
+    "spec.template",
     "spec.taints",
     "spec.schedulingGates",
     "spec.nodeSelector",
@@ -75,54 +77,32 @@ def render_pod(raw: dict[str, Any], include_managed_fields: bool) -> YamlManifes
 
 
 def render_workload(
-    wl: WorkloadItem, raw_pods: list[dict[str, Any]], include_managed_fields: bool
+    wl: WorkloadItem,
+    raw_pods: list[dict[str, Any]],
+    include_managed_fields: bool,
+    raw_owners: list[dict[str, Any]] | None = None,
 ) -> YamlManifestResponse:
+    owners = [
+        _sanitize(owner, str(owner.get("kind") or "Object"), include_managed_fields)
+        for owner in (raw_owners or [])
+    ]
     pods = sorted(
         (_sanitize(p, "Pod", include_managed_fields) for p in raw_pods),
         key=lambda d: d.get("metadata", {}).get("name", ""),
     )
-    rep = pods[0] if pods else {}
-    rep_meta = rep.get("metadata", {})
-    namespace = rep_meta.get("namespace")
-    wl_doc: dict[str, Any] = {
-        "apiVersion": "kube-sim.io/v1alpha1",
-        "kind": "Workload",
-        "metadata": {
-            "name": wl.workloadId,
-            "namespace": namespace,
-            "labels": rep_meta.get("labels") or {},
-            "annotations": rep_meta.get("annotations") or {},
-        },
-        "spec": {
-            "replicas": wl.totalPods,
-            "gangScheduling": {
-                "enabled": wl.isGang,
-                "gangId": wl.gangId,
-                "minAvailable": wl.totalPods if wl.isGang else 1,
-            },
-            "template": {
-                "metadata": {
-                    "labels": rep_meta.get("labels") or {},
-                    "annotations": rep_meta.get("annotations") or {},
-                },
-                "spec": rep.get("spec") or {},
-            },
-        },
-        "status": {
-            "phase": wl.phase,
-            "desiredPods": wl.totalPods,
-            "runningPods": wl.runningPods,
-            "pendingPods": wl.pendingPods,
-            "unschedulablePods": wl.unschedulablePods,
-            "failureCategory": wl.failureCategory,
-            "schedulerMessage": wl.schedulerMessage,
-        },
-    }
-    docs = [wl_doc, *pods]
+    docs = [*owners, *pods]
+    namespace = next(
+        (
+            (d.get("metadata") or {}).get("namespace")
+            for d in docs
+            if (d.get("metadata") or {}).get("namespace")
+        ),
+        None,
+    )
     return YamlManifestResponse(
         kind="Workload",
         name=wl.workloadId,
         namespace=namespace,
         yaml="---\n".join(_dump(d) for d in docs),
-        highlights=_highlights(docs, extra=["spec.gangScheduling", "status"]),
+        highlights=_highlights(docs),
     )

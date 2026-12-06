@@ -61,6 +61,54 @@ from app.slot_mapper import build_node_snapshot
 
 logger = logging.getLogger("kube_sim.state")
 
+_KIND_TO_PLURAL: dict[str, str] = {
+    "ReplicationController": "replicationcontrollers",
+    "ReplicaSet": "replicasets",
+    "Deployment": "deployments",
+    "StatefulSet": "statefulsets",
+    "DaemonSet": "daemonsets",
+    "Job": "jobs",
+    "CronJob": "cronjobs",
+    "PodGroup": "podgroups",
+    "PyTorchJob": "pytorchjobs",
+    "TFJob": "tfjobs",
+    "MPIJob": "mpijobs",
+    "RayJob": "rayjobs",
+    "RayCluster": "rayclusters",
+    "LeaderWorkerSet": "leaderworkersets",
+    "JobSet": "jobsets",
+}
+
+
+def _owner_resource_path(api_version: str, kind: str, namespace: str, name: str) -> str:
+    plural = _KIND_TO_PLURAL.get(kind)
+    if plural is None:
+        low = kind.lower()
+        if low.endswith(("s", "x", "z", "ch", "sh")):
+            plural = f"{low}es"
+        elif low.endswith("y") and len(low) > 1 and low[-2] not in "aeiou":
+            plural = f"{low[:-1]}ies"
+        else:
+            plural = f"{low}s"
+    if "/" in api_version:
+        return f"/apis/{api_version}/namespaces/{namespace}/{plural}/{name}"
+    return f"/api/{api_version}/namespaces/{namespace}/{plural}/{name}"
+
+
+def _extract_owner_refs(raw_obj: dict[str, Any], default_ns: str) -> list[tuple[str, str, str, str]]:
+    meta = raw_obj.get("metadata") or {}
+    ns = str(meta.get("namespace") or default_ns)
+    refs = [r for r in (meta.get("ownerReferences") or []) if isinstance(r, dict)]
+    refs.sort(key=lambda r: 0 if r.get("controller") is True else 1)
+    out: list[tuple[str, str, str, str]] = []
+    for ref in refs:
+        api_version = str(ref.get("apiVersion") or "").strip()
+        kind = str(ref.get("kind") or "").strip()
+        name = str(ref.get("name") or "").strip()
+        if api_version and kind and name:
+            out.append((ns, api_version, kind, name))
+    return out
+
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
@@ -443,7 +491,60 @@ class ClusterStateManager:
             raise HTTPException(status_code=404, detail=f"Pod '{name}' not found in cluster state")
         return render_pod(raw, include_managed_fields)
 
-    def yaml_for_workload(
+    async def _fetch_workload_owners(
+        self, raw_pods: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        client = self._k8s_client
+        if client is None or not self._cluster_connected or self._using_demo_data:
+            return []
+
+        direct_keys: list[tuple[str, str, str, str]] = []
+        seen_direct: set[tuple[str, str, str, str]] = set()
+        for pod in raw_pods:
+            for key in _extract_owner_refs(pod, WORKLOAD_NAMESPACE):
+                if key not in seen_direct:
+                    seen_direct.add(key)
+                    direct_keys.append(key)
+
+        if not direct_keys:
+            return []
+
+        async def _get_owner(key: tuple[str, str, str, str]) -> dict[str, Any] | None:
+            ns, api_version, kind, name = key
+            path = _owner_resource_path(api_version, kind, ns, name)
+            try:
+                obj = await client.request("GET", path, allow_not_found=True)
+            except (HTTPError, RuntimeError):
+                return None
+            if not isinstance(obj, dict):
+                return None
+            doc = dict(obj)
+            doc.setdefault("apiVersion", api_version)
+            doc.setdefault("kind", kind)
+            return doc
+
+        direct_docs: list[dict[str, Any]] = []
+        fetched_keys: set[tuple[str, str, str, str]] = set()
+        for key in direct_keys:
+            doc = await _get_owner(key)
+            if doc is not None:
+                fetched_keys.add(key)
+                direct_docs.append(doc)
+
+        parent_docs: list[dict[str, Any]] = []
+        for doc in direct_docs:
+            doc_ns = str((doc.get("metadata") or {}).get("namespace") or WORKLOAD_NAMESPACE)
+            for pkey in _extract_owner_refs(doc, doc_ns):
+                if pkey in fetched_keys:
+                    continue
+                fetched_keys.add(pkey)
+                pdoc = await _get_owner(pkey)
+                if pdoc is not None:
+                    parent_docs.append(pdoc)
+
+        return [*parent_docs, *direct_docs]
+
+    async def yaml_for_workload(
         self, workload_id: str, include_managed_fields: bool = False
     ) -> YamlManifestResponse:
         wl = self._workloads_by_id.get(workload_id)
@@ -453,7 +554,8 @@ class ClusterStateManager:
             )
         _, parsed_pods = self._wl_pods_lookup[workload_id]
         raw_pods = [self._raw_pods[p.name] for p in parsed_pods if p.name in self._raw_pods]
-        return render_workload(wl, raw_pods, include_managed_fields)
+        raw_owners = await self._fetch_workload_owners(raw_pods)
+        return render_workload(wl, raw_pods, include_managed_fields, raw_owners=raw_owners)
 
     async def apply_scenario(self, preset_id: str) -> ScenarioApplyResponse:
         if preset_id not in VALID_PRESET_IDS:

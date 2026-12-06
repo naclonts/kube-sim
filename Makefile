@@ -13,7 +13,7 @@ help:
 	@echo "kube-sim developer commands:"
 	@echo "  make run [PRESET=...] [RESEED=1]  Start full stack (KWOK + Seeder + Backend :8765 + UI :5173)"
 	@echo "  make stop                         Stop UI, Backend, and pause KWOK cluster processes"
-	@echo "  make install-kwok                 Download kwokctl & kwok v0.7.0 into ./bin/"
+	@echo "  make install-kwok                 Download kwokctl & kwok v0.8.0 into ./bin/"
 	@echo "  make cluster-up                   Create/start KWOK cluster 'kube-sim' (--runtime=binary)"
 	@echo "  make cluster-down                 Delete KWOK cluster 'kube-sim'"
 	@echo "  make cluster-status               Show live KWOK cluster & workload status"

@@ -1111,6 +1111,8 @@ export function evaluateOfflineWorkloadDiagnosis(
     INSUFFICIENT_TOTAL_GPU: `Cluster-wide free capacity on target SKU is below total request.`,
     GANG_QUORUM_WAIT: `All-or-nothing gang gate holding (${fitNodeCount}/${workload.totalPods} candidate hosts currently fit).`,
     SCHEDULER_QUEUE: `Queued for scheduler evaluation (${fitNodeCount} candidate hosts fit).`,
+    QUOTA_QUEUED: `Queued in Kueue ClusterQueue awaiting nominal/cohort quota or TAS topology block.`,
+    PREEMPTED: `Workload was preempted to reclaim cohort/priority quota.`,
   };
 
   return {

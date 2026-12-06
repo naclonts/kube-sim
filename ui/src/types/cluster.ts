@@ -1,5 +1,8 @@
 export type GpuMode = "whole" | "mig" | "time-sliced" | "none";
 export type WorkloadPhase = "Running" | "Pending" | "Unschedulable";
+export type SchedulingStrategyId = "kueue" | "k8s-native" | "raw";
+export type ScoringProfileId = "spread" | "binpack";
+export type ControllerKind = "Pod" | "Job" | "JobSet" | "Deployment";
 
 export const NODE_TYPES = {
   "cpu-standard": "CPU only",
@@ -22,7 +25,31 @@ export type FailureCategory =
   | "TOPOLOGY_RACK_MISMATCH"
   | "INSUFFICIENT_TOTAL_GPU"
   | "GANG_QUORUM_WAIT"
-  | "SCHEDULER_QUEUE";
+  | "SCHEDULER_QUEUE"
+  | "QUOTA_QUEUED"
+  | "PREEMPTED";
+
+export interface SchedulingStrategyInfo {
+  strategyId: SchedulingStrategyId;
+  title: string;
+  description: string;
+}
+
+export interface QueueSummary {
+  name: string;
+  localQueueName: string;
+  cohort: string | null;
+  pendingWorkloads: number;
+  admittedWorkloads: number;
+  quotaGpuAllocated: number;
+  quotaGpuNominal: number;
+  borrowedGpu: number;
+}
+
+export interface ScenarioApplyRequest {
+  strategy?: SchedulingStrategyId;
+  scoringProfile?: ScoringProfileId;
+}
 
 export type NodeFitCode =
   | "FIT"
@@ -110,6 +137,12 @@ export interface WorkloadItem {
   failureCategory: FailureCategory;
   schedulerMessage: string | null;
 
+  // Strategy & Controller Metadata
+  controllerKind?: ControllerKind;
+  schedulerStrategy?: SchedulingStrategyId;
+  queueName?: string | null;
+  admissionStatus?: string | null;
+
   // Gang / Replica Metadata
   isGang: boolean;
   gangId: string | null;
@@ -183,36 +216,49 @@ export interface ClusterSnapshot {
   timestampMs: number;
   clusterConnected: boolean;
   activePreset: string | null;
+  activeStrategy?: SchedulingStrategyId;
+  scoringProfile?: ScoringProfileId;
   seedingInProgress: boolean;
   metrics: ClusterMetrics;
   nodes: NodeSnapshot[];
   workloads: WorkloadItem[];
+  queues?: QueueSummary[];
 }
 
 // [nodeName, cpuUtilPct, ramUtilPct, gpuLineComputePcts[], gpuLineVramPcts[]]
 export type NodeUtilTuple = [string, number, number, number[], number[]];
 
+export interface SnapshotWsMessage {
+  type: "snapshot";
+  snapshot: ClusterSnapshot;
+}
+
+export interface TickWsMessage {
+  type: "tick";
+  seq: number;
+  timestampMs: number;
+  clusterConnected: boolean;
+  activePreset: string | null;
+  activeStrategy?: SchedulingStrategyId;
+  scoringProfile?: ScoringProfileId;
+  seedingInProgress: boolean;
+  metrics: ClusterMetrics;
+  nodeUtils: NodeUtilTuple[];
+}
+
+export interface SeedingStatusWsMessage {
+  type: "seeding_status";
+  seedingInProgress: boolean;
+  presetId: string | null;
+  strategyId?: SchedulingStrategyId | null;
+  scoringProfile?: ScoringProfileId | null;
+  message: string;
+}
+
 export type ServerWsMessage =
-  | {
-      type: "snapshot";
-      snapshot: ClusterSnapshot;
-    }
-  | {
-      type: "tick";
-      seq: number;
-      timestampMs: number;
-      clusterConnected: boolean;
-      activePreset: string | null;
-      seedingInProgress: boolean;
-      metrics: ClusterMetrics;
-      nodeUtils: NodeUtilTuple[];
-    }
-  | {
-      type: "seeding_status";
-      seedingInProgress: boolean;
-      presetId: string | null;
-      message: string;
-    };
+  | SnapshotWsMessage
+  | TickWsMessage
+  | SeedingStatusWsMessage;
 
 export interface ScenarioPresetInfo {
   presetId: string;
@@ -224,6 +270,9 @@ export interface ScenarioPresetInfo {
 export interface ScenariosResponse {
   presets: ScenarioPresetInfo[];
   activePreset: string | null;
+  activeStrategy?: SchedulingStrategyId;
+  scoringProfile?: ScoringProfileId;
+  strategies?: SchedulingStrategyInfo[];
   seedingInProgress: boolean;
   lastSeedError: string | null;
 }

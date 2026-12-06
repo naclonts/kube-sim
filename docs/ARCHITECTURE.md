@@ -21,7 +21,7 @@ Phase 1 is split into **three isolated work packages**. Do **not** create or edi
 | Resource | Canonical Value |
 | :--- | :--- |
 | **Repository Root** | `<repo-root>` (`$PWD`) |
-| **KWOK Binaries** | `./bin/kwokctl` & `./bin/kwok` (`v0.7.0`, `linux/amd64`) |
+| **KWOK Binaries** | `./bin/kwokctl` & `./bin/kwok` (`v0.8.0`, `linux/amd64`) |
 | **KWOK Workdir (`KWOK_WORKDIR`)** | `./.kwok` (`$PWD/.kwok`) |
 | **Cluster Name** | `kube-sim` (`--runtime=binary`) |
 | **Default Kubeconfig Path** | `./.kwok/clusters/kube-sim/kubeconfig` |
@@ -40,7 +40,7 @@ Phase 1 is split into **three isolated work packages**. Do **not** create or edi
 
 ### 3.1 Scripts & `Makefile` Targets
 WP-A MUST provide executable (`chmod +x`) scripts:
-1. `./scripts/install-kwok.sh`: Idempotently downloads `kwokctl-linux-amd64` and `kwok-linux-amd64` (`v0.7.0`) from `https://github.com/kubernetes-sigs/kwok/releases/download/v0.7.0/...` into `./bin/kwokctl` and `./bin/kwok`.
+1. `./scripts/install-kwok.sh`: Idempotently downloads `kwokctl-linux-amd64` and `kwok-linux-amd64` (`v0.8.0`) from `https://github.com/kubernetes-sigs/kwok/releases/download/v0.8.0/...` into `./bin/kwokctl` and `./bin/kwok`.
 2. `./scripts/cluster.sh <up|down|status|kubeconfig>`:
    - Sets `export KWOK_WORKDIR="${REPO_ROOT}/.kwok"` and `export PATH="${REPO_ROOT}/bin:$PATH"`.
    - `up`: Creates cluster `kube-sim` with `--runtime=binary --config="${REPO_ROOT}/infra/kwok/kwokctl-config.yaml"` if not already running, waits for `kube-apiserver` readiness, ensures namespace `kube-sim-workloads` exists, and prints kubeconfig location.
@@ -168,7 +168,7 @@ metadata:
 - `POST /api/scenarios/{preset_id}/apply` -> Validates `preset_id in {"empty", "default-500", "fragmented-hotspot", "stress-2500", "stress-5000"}`, spawns `<repo-root>/scripts/seed.sh --preset <preset_id>` asynchronously if not already seeding, broadcasts `seeding_status` on WebSocket, and triggers a fresh `snapshot` broadcast when complete.
 - `POST /api/nodes` with `{name, type}` creates a simulated node. `DELETE /api/nodes/{name}` removes a simulated node and its bound simulator pods. Both return a `ClusterSnapshot`.
 - `GET /api/scenarios/export` returns a versioned JSON scenario with simulated nodes and workload pods. `POST /api/scenarios/import` restores a scenario and returns a `ClusterSnapshot`. The simulator recomputes utilization after restoring the topology.
-- `GET /api/yaml/node/{node_name}`, `GET /api/yaml/pod/{pod_name}`, `GET /api/yaml/workload/{workload_id}` (all take `?include_managed_fields=false`) -> `YamlManifestResponse { kind: "Node"|"Pod"|"Workload", name, namespace|null, yaml, highlights[] }`. Node/Pod return the raw K8s manifest (`managedFields` stripped by default). Workload returns multi-doc YAML: a synthesized `kube-sim.io/v1alpha1 Workload` doc (replicas, gangScheduling, template, status) followed by every constituent Pod. `highlights` lists present sections (`spec.taints`, `spec.tolerations`, `spec.affinity`, `status.allocatable`, ...) so the UI can offer jump links. `WorkloadItem.pods` is uncapped (every pod of the workload). 404 on unknown IDs.
+- `GET /api/yaml/node/{node_name}`, `GET /api/yaml/pod/{pod_name}`, `GET /api/yaml/workload/{workload_id}` (all take `?include_managed_fields=false`) -> `YamlManifestResponse { kind: "Node"|"Pod"|"Workload", name, namespace|null, yaml, highlights[] }`. Node/Pod return the raw K8s manifest (`managedFields` stripped by default). Workload returns multi-doc YAML containing only real K8s manifests: any resolved `ownerReferences` controllers (e.g., `Deployment`, `ReplicaSet`, `Job`) followed by every constituent `Pod`. `highlights` lists present sections (`spec.taints`, `spec.tolerations`, `spec.affinity`, `status.allocatable`, ...) so the UI can offer jump links. `WorkloadItem.pods` is uncapped (every pod of the workload). 404 on unknown IDs.
 - `GET /api/diagnose/{workload_id}` -> `WorkloadDiagnosis` (evaluates every node in the cluster against one representative pod of `workload_id` + gang/rack requirements so UI Click-to-Highlight X-Ray renders exact per-node rejection codes across all 500–5,000 nodes).
 
 ### 4.3 WebSocket Protocol (`WS /ws/stream`)

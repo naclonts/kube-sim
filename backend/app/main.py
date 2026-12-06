@@ -115,7 +115,7 @@ def create_app(state_manager: ClusterStateManager | None = None) -> FastAPI:
     async def get_workload_yaml(
         workload_id: str, request: Request, include_managed_fields: bool = False
     ) -> YamlManifestResponse:
-        return _mgr(request).yaml_for_workload(workload_id, include_managed_fields)
+        return await _mgr(request).yaml_for_workload(workload_id, include_managed_fields)
 
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket) -> None:

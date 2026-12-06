@@ -34,7 +34,7 @@ make stop
 | Component | Path | Endpoint / Output | Description |
 | :--- | :--- | :--- | :--- |
 | **Full-Stack Launcher** | `scripts/run.sh`, `scripts/stop.sh` | `make run` / `make stop` | One-command bootstrap & lifecycle for KWOK, seeder, FastAPI backend, and Vite UI |
-| **KWOK Control Plane** | `infra/kwok/`, `scripts/cluster.sh` | `./.kwok/clusters/kube-sim/kubeconfig` | Binary-mode `etcd` + `kube-apiserver` + `kube-scheduler` + `kwok-controller` (`v0.7.0`, QPS/burst tuned) |
+| **KWOK Control Plane** | `infra/kwok/`, `scripts/cluster.sh` | `./.kwok/clusters/kube-sim/kubeconfig` | Binary-mode `etcd` + `kube-apiserver` + `kube-scheduler` + `kwok-controller` (`v0.8.0`, QPS/burst tuned) |
 | **Async Scenario Seeder** | `scripts/seeder/`, `scripts/seed.sh` | Namespace `kube-sim-workloads` | High-concurrency `aiohttp` + `orjson` seeder creating 500–5,000 nodes + `/status` extended resources + workloads |
 | **Backend Bridge & Simulator** | `backend/` | `http://127.0.0.1:8765` | FastAPI K8s watcher, deterministic GPU/MIG/shared slot mapper, 1 Hz NumPy utilization ticker, X-Ray failure classifier |
 | **High-Scale Web UI** | `ui/` | `http://127.0.0.1:5173` | `<canvas>` Spine/Rack topology overview + `@tanstack/react-virtual` Node Inspector cards + Click-to-Highlight X-Ray |
@@ -74,7 +74,7 @@ Use `make run PRESET=empty RESEED=1` to start with a fresh empty scenario from t
 make install-kwok
 make cluster-up
 ```
-This downloads `kwokctl` and `kwok` (`v0.7.0`, `linux/amd64`) into `./bin/`, starts the `kube-sim` cluster using `--runtime=binary` (no Docker daemon required), ensures namespace `kube-sim-workloads` exists, and writes the kubeconfig to `./.kwok/clusters/kube-sim/kubeconfig`.
+This downloads `kwokctl` and `kwok` (`v0.8.0`, `linux/amd64`) into `./bin/`, starts the `kube-sim` cluster using `--runtime=binary` (no Docker daemon required), ensures namespace `kube-sim-workloads` exists, and writes the kubeconfig to `./.kwok/clusters/kube-sim/kubeconfig`.
 
 #### 2. Seed a Cluster Scenario
 ```bash

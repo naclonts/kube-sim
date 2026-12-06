@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_KUBECONFIG_PATH = REPO_ROOT / ".kwok" / "clusters" / "kube-sim" / "kubeconfig"
+DEFAULT_KUBECONFIG_PATH = REPO_ROOT / ".kwok" / "clusters" / "kube-sim" / "kubeconfig.yaml"
+LEGACY_KUBECONFIG_PATH = REPO_ROOT / ".kwok" / "clusters" / "kube-sim" / "kubeconfig"
 SEED_SCRIPT_PATH = REPO_ROOT / "scripts" / "seed.sh"
 WORKLOAD_NAMESPACE = "kube-sim-workloads"
 
@@ -91,6 +92,10 @@ def resolve_kubeconfig_path() -> Path:
         first = env_val.split(os.pathsep)[0].strip()
         if first:
             return Path(first).expanduser()
+    if DEFAULT_KUBECONFIG_PATH.exists():
+        return DEFAULT_KUBECONFIG_PATH
+    if LEGACY_KUBECONFIG_PATH.exists():
+        return LEGACY_KUBECONFIG_PATH
     return DEFAULT_KUBECONFIG_PATH
 
 

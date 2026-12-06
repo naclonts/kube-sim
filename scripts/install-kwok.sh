@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${REPO_ROOT}/bin"
-KWOK_VERSION="v0.7.0"
+KWOK_VERSION="v0.8.0"
 OS="linux"
 ARCH="amd64"
 

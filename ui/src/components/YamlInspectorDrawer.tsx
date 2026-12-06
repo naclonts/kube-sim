@@ -5,7 +5,19 @@ import { clusterStore, useClusterStore } from "../store/clusterStore";
 import type { YamlManifestResponse, YamlTarget } from "../types/cluster";
 import { toYaml } from "../utils/yaml";
 
-const KIND_LABEL = { node: "v1/Node", pod: "v1/Pod", workload: "Workload + Pods" } as const;
+const KIND_LABEL = { node: "v1/Node", pod: "v1/Pod", workload: "v1/Pod[]" } as const;
+
+function resolveKindBadge(kind: YamlTarget["kind"], manifest: YamlManifestResponse | null): string {
+  if (kind !== "workload" || !manifest) return KIND_LABEL[kind];
+  const firstDoc = manifest.yaml.split(/\n---\n/)[0] ?? "";
+  const kindMatch = /^kind:\s*(\S+)/m.exec(firstDoc);
+  const apiMatch = /^apiVersion:\s*(\S+)/m.exec(firstDoc);
+  const firstKind = kindMatch?.[1];
+  if (firstKind && firstKind !== "Pod") {
+    return apiMatch?.[1] ? `${apiMatch[1]}/${firstKind} + Pods` : `${firstKind} + Pods`;
+  }
+  return KIND_LABEL.workload;
+}
 
 // Offline preview has no backend, so synthesize a plausible manifest from the snapshot.
 function synthesizeOffline(target: YamlTarget): YamlManifestResponse {
@@ -44,15 +56,14 @@ function synthesizeOffline(target: YamlTarget): YamlManifestResponse {
     const p = wl?.pods.find((x) => x.name === target.name);
     return { kind: "Pod", name: target.name, namespace: "kube-sim-workloads", yaml: toYaml(pod(target.name, p?.nodeName ?? null)), highlights: ["metadata.labels", "spec.containers"] };
   }
-  const head = {
-    apiVersion: "kube-sim.io/v1alpha1",
+  const docs = (wl?.pods ?? []).map((p) => toYaml(pod(p.name, p.nodeName)));
+  return {
     kind: "Workload",
-    metadata: { name: target.name },
-    spec: { replicas: wl?.totalPods ?? 0, gangScheduling: { enabled: wl?.isGang ?? false, gangId: wl?.gangId ?? null } },
-    status: { phase: wl?.phase ?? "Unknown", runningPods: wl?.runningPods ?? 0, schedulerMessage: wl?.schedulerMessage ?? null },
+    name: target.name,
+    namespace: "kube-sim-workloads",
+    yaml: docs.join("---\n"),
+    highlights: ["metadata.labels", "spec.containers"],
   };
-  const docs = [toYaml(head), ...(wl?.pods ?? []).map((p) => toYaml(pod(p.name, p.nodeName)))];
-  return { kind: "Workload", name: target.name, namespace: "kube-sim-workloads", yaml: docs.join("---\n"), highlights: ["metadata.labels", "spec.containers", "spec.gangScheduling", "status"] };
 }
 
 // "spec.taints" -> index of the `taints:` line nested after a `spec:` line.
@@ -159,7 +170,7 @@ export function YamlInspectorDrawer() {
       <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <FileCode2 className="h-4 w-4 text-amber-300 shrink-0" />
-          <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">{KIND_LABEL[target.kind]}</span>
+          <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">{resolveKindBadge(target.kind, manifest)}</span>
           <h2 className="truncate font-mono text-sm font-bold text-slate-100">{target.name}</h2>
           {manifest?.namespace && <span className="font-mono text-[10px] text-slate-500">ns/{manifest.namespace}</span>}
         </div>
