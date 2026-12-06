@@ -4,6 +4,7 @@ import type {
   NodeType,
   ScenarioApplyRequest,
   ScenariosResponse,
+  SchedulingObjectRef,
   WorkloadCreateRequest,
   WorkloadForm,
   WorkloadDiagnosis,
@@ -75,12 +76,20 @@ export async function fetchYaml(
   kind: YamlKind,
   name: string,
   includeManagedFields: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  related?: SchedulingObjectRef,
 ): Promise<YamlManifestResponse> {
-  const url = `/api/yaml/${kind}/${encodeURIComponent(name)}?include_managed_fields=${includeManagedFields}`;
+  const path = `/api/yaml/${kind}/${encodeURIComponent(name)}${related ? "/related" : ""}`;
+  const query = new URLSearchParams({ include_managed_fields: String(includeManagedFields) });
+  if (related) {
+    query.set("api_version", related.apiVersion);
+    query.set("kind", related.kind);
+    query.set("name", related.name);
+  }
+  const url = `${path}?${query}`;
   const res = await fetch(url, { signal });
   if (!res.ok) {
-    throw new Error(`GET /api/yaml/${kind}/${name} failed (${res.status})`);
+    throw new Error(`GET ${path} failed (${res.status})`);
   }
   return (await res.json()) as YamlManifestResponse;
 }

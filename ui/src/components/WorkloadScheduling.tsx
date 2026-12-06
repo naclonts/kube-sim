@@ -1,4 +1,4 @@
-import { LogOut } from "lucide-react";
+import { FileCode2, LogOut } from "lucide-react";
 import { clusterStore, useClusterStore } from "../store/clusterStore";
 import type { WorkloadItem } from "../types/cluster";
 import { controllerBadgeLabel, isPartialDeadlock } from "../utils/format";
@@ -35,6 +35,76 @@ export function WorkloadSchedulingBadges({ workload }: { workload: WorkloadItem 
         <span className={`${badge} ${queue}`}>TAS · {topology}</span>
       )}
     </>
+  );
+}
+
+export function WorkloadSchedulingDetails({ workload }: { workload: WorkloadItem }) {
+  const details = workload.schedulingDetails;
+  if (!details) return null;
+
+  return (
+    <section aria-label="Scheduling details" className="space-y-2 rounded border border-slate-800 bg-panel-950/70 p-2.5 text-[11px]">
+      <h3 className="font-semibold text-slate-200">Scheduling details</h3>
+      {details.conditions.length > 0 && (
+        <dl className="space-y-1.5">
+          {details.conditions.map((condition) => (
+            <div key={condition.type}>
+              <dt className="flex flex-wrap items-center gap-1.5">
+                <span className={`${badge} ${muted}`}>{condition.type}={condition.status}</span>
+                {condition.reason && <span className="text-slate-300">{condition.reason}</span>}
+              </dt>
+              {condition.message && <dd className="mt-0.5 whitespace-pre-wrap break-words text-slate-400">{condition.message}</dd>}
+            </div>
+          ))}
+        </dl>
+      )}
+      {details.assignments.length > 0 && (
+        <div className="space-y-1.5">
+          <h4 className="text-slate-300">PodSet assignments</h4>
+          {details.assignments.map((assignment) => (
+            <div key={assignment.name} className="space-y-0.5">
+              <p className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                <span className="font-semibold text-slate-200">{assignment.name}</span>
+                {Object.entries(assignment.flavors).map(([resource, flavor]) => (
+                  <span key={resource} className="text-slate-400">{resource} → <span className="text-indigo-200">{flavor}</span></span>
+                ))}
+              </p>
+              {assignment.topologyDomains.length > 0 && (
+                <details className="text-slate-400">
+                  <summary className="cursor-pointer">Topology placement ({assignment.topologyDomains.length} {assignment.topologyDomains.length === 1 ? "domain" : "domains"})</summary>
+                  <ul className="mt-0.5 space-y-0.5 pl-4">
+                    {assignment.topologyDomains.map(({ count, values }) => (
+                      <li key={JSON.stringify(values)}>
+                        {count} {count === 1 ? "pod" : "pods"} · {assignment.topologyLevels.map((level, i) => `${level}=${values[i]}`).join(" · ")}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {details.objects.length > 0 && (
+        <div className="space-y-1 border-t border-slate-800 pt-2">
+          <h4 className="text-slate-300">Related objects</h4>
+          <ul className="flex flex-wrap gap-1.5">
+            {details.objects.map((object) => {
+              const kind = object.kind === "Workload" && object.apiVersion.startsWith("kueue.x-k8s.io/")
+                ? "Kueue Workload" : object.kind;
+              return (
+                <li key={`${object.apiVersion}/${object.kind}/${object.name}`} className="max-w-full">
+                  <button type="button" aria-label={`View ${kind} ${object.name} YAML`} title={`${object.apiVersion}/${object.kind}`} onClick={() => clusterStore.openYaml({ kind: "workload", name: workload.workloadId, related: object })} className="inline-flex max-w-full items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-left text-[10px] text-amber-200 hover:bg-amber-500/20">
+                    <FileCode2 className="h-3 w-3 shrink-0" />
+                    <span className="break-all">{kind} · {object.name}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </section>
   );
 }
 

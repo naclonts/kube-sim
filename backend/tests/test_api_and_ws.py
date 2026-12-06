@@ -295,7 +295,7 @@ async def test_suspended_kueue_jobset_appears_before_pods() -> None:
             }],
         },
     }
-    mgr.load_raw_cluster_state({node["metadata"]["name"]: node}, {}, scheduling_resources={
+    scheduling_resources = {
         "jobsets": [{
             "metadata": {"name": job_name, "uid": "jobset-uid", "namespace": "kube-sim-workloads",
                          "labels": {"kueue.x-k8s.io/queue-name": "lq-training"}},
@@ -306,12 +306,15 @@ async def test_suspended_kueue_jobset_appears_before_pods() -> None:
             },
         }],
         "admissions": [{
-            "metadata": {"name": "kueue-workload", "ownerReferences": [
+            "metadata": {"name": "kueue-workload", "namespace": "kube-sim-workloads", "ownerReferences": [
                 {"uid": "jobset-uid", "name": job_name, "kind": "JobSet"},
             ]},
             "spec": {"queueName": "lq-training", "podSets": [{"name": "workers", "count": 4}]},
-            "status": {"conditions": [{"type": "QuotaReserved", "status": "False",
-                                       "message": "Waiting for quota"}]},
+            "status": {"conditions": [{
+                "type": "QuotaReserved", "status": "False", "reason": "Pending",
+                "lastTransitionTime": "2026-01-01T00:00:00Z",
+                "message": "insufficient quota for nvidia.com/gpu in flavor rf-a100-mig",
+            }]},
         }],
         "localqueues": [{"metadata": {"name": "lq-training"}, "spec": {"clusterQueue": "cq-training"}}],
         "queues": [{
@@ -325,7 +328,12 @@ async def test_suspended_kueue_jobset_appears_before_pods() -> None:
                 {"name": "nvidia.com/gpu", "total": "4", "borrowed": "1"},
             ]}]},
         }],
-    })
+        "flavors": [{"metadata": {"name": "rf-h100-whole"}, "spec": {"nodeLabels": {
+            "kube-sim.io/node-pool": "h100-whole",
+        }}}],
+    }
+    nodes = {node["metadata"]["name"]: node}
+    mgr.load_raw_cluster_state(nodes, {}, scheduling_resources=scheduling_resources)
     app = create_app(mgr)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -337,6 +345,17 @@ async def test_suspended_kueue_jobset_appears_before_pods() -> None:
             assert workload["pendingPods"] == 4
             assert workload["pods"] == []
             assert workload["perPodGpuRequest"] == 2
+            details = workload["schedulingDetails"]
+            assert details["conditions"] == [{
+                "type": "QuotaReserved", "status": "False", "reason": "Pending",
+                "message": workload["schedulerMessage"],
+            }]
+            assert "insufficient quota" in details["conditions"][0]["message"]
+            assert details["assignments"] == []
+            assert [(item["kind"], item["name"]) for item in details["objects"]] == [
+                ("JobSet", job_name), ("Workload", "kueue-workload"),
+                ("LocalQueue", "lq-training"), ("ClusterQueue", "cq-training"),
+            ]
             queue, = snapshot["queues"]
             assert queue["pendingWorkloads"] == 1
             assert queue["quotaGpuAllocated"] == 4
@@ -350,3 +369,47 @@ async def test_suspended_kueue_jobset_appears_before_pods() -> None:
             assert [doc["kind"] for doc in yaml.safe_load_all(manifest["yaml"])] == [
                 "JobSet", "Workload", "LocalQueue",
             ]
+
+            related_path = f"/api/yaml/workload/{job_name}/related"
+            params = {"api_version": "kueue.x-k8s.io/v1beta2", "kind": "Workload", "name": "kueue-workload"}
+            response = await client.get(related_path, params=params)
+            assert response.status_code == 200
+            doc = yaml.safe_load(response.json()["yaml"])
+            assert doc["apiVersion"] == params["api_version"]
+            assert doc["metadata"]["name"] == params["name"]
+            assert doc["status"]["conditions"][0]["status"] == "False"
+            assert (await client.get(related_path, params={**params, "api_version": "scheduling.k8s.io/v1alpha2"})).status_code == 404
+
+            scheduling_resources["admissions"][0]["status"] = {
+                "conditions": [{"type": "Admitted", "status": "True"}],
+                "admission": {"clusterQueue": "cq-training", "podSetAssignments": [{
+                    "name": "workers",
+                    "flavors": {"nvidia.com/gpu": "rf-h100-whole"},
+                    "topologyAssignment": {
+                        "levels": ["topology.kubernetes.io/rack", "kubernetes.io/hostname"],
+                        "slices": [{
+                            "domainCount": 2,
+                            "podCounts": {"universal": 2},
+                            "valuesPerLevel": [
+                                {"universal": "rack-1"},
+                                {"individual": {"prefix": "node-", "roots": ["1", "2"], "suffix": "-gpu"}},
+                            ],
+                        }],
+                    },
+                }]},
+            }
+            mgr.load_raw_cluster_state(nodes, {}, scheduling_resources=scheduling_resources)
+            workload, = (await client.get("/api/snapshot")).json()["workloads"]
+            assert workload["admissionStatus"] == "Admitted"
+            assignment, = workload["schedulingDetails"]["assignments"]
+            assert assignment["flavors"] == {"nvidia.com/gpu": "rf-h100-whole"}
+            assert assignment["topologyDomains"] == [
+                {"count": 2, "values": ["rack-1", "node-1-gpu"]},
+                {"count": 2, "values": ["rack-1", "node-2-gpu"]},
+            ]
+            params = {**params, "kind": "ResourceFlavor", "name": "rf-h100-whole"}
+            response = await client.get(related_path, params=params)
+            assert response.status_code == 200
+            assert yaml.safe_load(response.json()["yaml"])["spec"]["nodeLabels"] == {
+                "kube-sim.io/node-pool": "h100-whole",
+            }

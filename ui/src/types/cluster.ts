@@ -149,6 +149,29 @@ export interface WorkloadPodSummary {
   schedulerMessage: string | null;
 }
 
+export interface SchedulingObjectRef {
+  apiVersion: string;
+  kind: string;
+  name: string;
+  namespace: string | null;
+}
+
+export interface WorkloadSchedulingDetails {
+  conditions: {
+    type: string;
+    status: string;
+    reason: string | null;
+    message: string | null;
+  }[];
+  assignments: {
+    name: string;
+    flavors: Record<string, string>;
+    topologyLevels: string[];
+    topologyDomains: { count: number; values: string[] }[];
+  }[];
+  objects: SchedulingObjectRef[];
+}
+
 export interface WorkloadItem {
   workloadId: string;
   workloadType: string;
@@ -163,6 +186,7 @@ export interface WorkloadItem {
   schedulerStrategy: SchedulingStrategyId;
   queueName: string | null;
   admissionStatus: string | null;
+  schedulingDetails?: WorkloadSchedulingDetails | null;
 
   // Gang / Replica Metadata
   isGang: boolean;
@@ -370,7 +394,7 @@ export type ConnectionState =
   | "offline-preview";
 
 export interface YamlManifestResponse {
-  kind: "Node" | "Pod" | "Workload";
+  kind: string;
   name: string;
   namespace: string | null;
   yaml: string;
@@ -379,7 +403,6 @@ export interface YamlManifestResponse {
 
 export type YamlKind = "node" | "pod" | "workload";
 
-export interface YamlTarget {
-  kind: YamlKind;
-  name: string;
-}
+export type YamlTarget =
+  | { kind: "node" | "pod"; name: string; related?: never }
+  | { kind: "workload"; name: string; related?: SchedulingObjectRef };

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { clusterStore, useClusterStore } from "../store/clusterStore";
 import type { FailureCategory, NodeSnapshot, WorkloadItem } from "../types/cluster";
 import { FAILURE_CATEGORY_META, formatGiB, shortSkuLabel } from "../utils/format";
-import { EvictWorkloadButton, KueueQuotaStrip, WorkloadSchedulingBadges } from "./WorkloadScheduling";
+import { EvictWorkloadButton, KueueQuotaStrip, WorkloadSchedulingBadges, WorkloadSchedulingDetails } from "./WorkloadScheduling";
 import { AddWorkload } from "./AddWorkload";
 
 type PhaseTab = "All" | "Unschedulable" | "Pending" | "Running";
@@ -249,11 +249,14 @@ function WorkloadRow({ w, live, open, focused, onToggle }: { w: WorkloadItem; li
   const blockedPct = w.totalPods > 0 ? ((w.pendingPods + w.unschedulablePods) / w.totalPods) * 100 : 0;
   const avgCompute = live && live.lines ? live.compute / live.lines : null;
   const avgVram = live && live.lines ? live.vram / live.lines : null;
+  const disclosure = w.schedulingDetails ? "workload details" : "pods";
+  const messageInDetails = open && w.schedulerMessage
+    && w.schedulingDetails?.conditions.some((condition) => condition.message === w.schedulerMessage);
 
   return (
     <div data-testid={`workload-row-${w.workloadId}`} className={`rounded-lg border bg-panel-900/95 p-3 font-mono text-xs space-y-2 ${focused ? "border-violet-400 ring-1 ring-violet-400/50" : "border-slate-800"}`}>
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" onClick={onToggle} aria-label={open ? "Collapse pods" : "Expand pods"} className="text-slate-400 hover:text-white">
+        <button type="button" onClick={onToggle} aria-expanded={open} aria-label={`${open ? "Collapse" : "Expand"} ${disclosure}`} className="text-slate-400 hover:text-white">
           {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
         </button>
         <span className="font-bold text-slate-100">{w.workloadId}</span>
@@ -307,11 +310,12 @@ function WorkloadRow({ w, live, open, focused, onToggle }: { w: WorkloadItem; li
       ) : (
         <div className="text-[11px]">
           <span className={`mr-2 rounded border px-1.5 py-0.5 text-[10px] ${meta.badgeClass}`}>{meta.shortLabel}</span>
-          <span className="text-slate-400">{w.schedulerMessage ?? "Waiting for scheduler"}</span>
+          {!messageInDetails && <span className="text-slate-400">{w.schedulerMessage ?? "Waiting for scheduler"}</span>}
         </div>
       )}
 
-      {open && (
+      {open && <WorkloadSchedulingDetails workload={w} />}
+      {open && w.pods.length > 0 && (
         <table className="w-full border-t border-slate-800 text-[11px]">
           <thead>
             <tr className="text-left text-[10px] uppercase text-slate-500">

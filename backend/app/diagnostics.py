@@ -723,6 +723,7 @@ def build_workloads_and_diagnoses(
             schedulerStrategy=workload_scheduling.strategy,
             queueName=workload_scheduling.queue_name,
             admissionStatus=workload_scheduling.admission_status,
+            schedulingDetails=workload_scheduling.details,
             isGang=is_gang,
             gangId=gang_id,
             totalPods=total_pods,

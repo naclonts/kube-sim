@@ -116,6 +116,38 @@ class WorkloadPodSummary(WireModel):
     schedulerMessage: str | None
 
 
+class SchedulingObjectRef(WireModel):
+    apiVersion: str
+    kind: str
+    name: str
+    namespace: str | None = None
+
+
+class SchedulingCondition(WireModel):
+    type: str
+    status: str
+    reason: str | None = None
+    message: str | None = None
+
+
+class TopologyDomainAssignment(WireModel):
+    count: int
+    values: list[str]
+
+
+class PodSetSchedulingAssignment(WireModel):
+    name: str
+    flavors: dict[str, str]
+    topologyLevels: list[str]
+    topologyDomains: list[TopologyDomainAssignment]
+
+
+class WorkloadSchedulingDetails(WireModel):
+    conditions: list[SchedulingCondition]
+    assignments: list[PodSetSchedulingAssignment]
+    objects: list[SchedulingObjectRef]
+
+
 class WorkloadItem(WireModel):
     workloadId: str
     workloadType: str
@@ -128,6 +160,7 @@ class WorkloadItem(WireModel):
     schedulerStrategy: SchedulingStrategyId = "kueue"
     queueName: str | None = None
     admissionStatus: str | None = None
+    schedulingDetails: WorkloadSchedulingDetails | None = None
 
     # Gang / Replica Metadata
     isGang: bool
@@ -369,7 +402,7 @@ class WorkloadDiagnosis(WireModel):
 
 
 class YamlManifestResponse(WireModel):
-    kind: Literal["Node", "Pod", "Workload"]
+    kind: str
     name: str
     namespace: str | None
     yaml: str

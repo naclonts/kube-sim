@@ -30,7 +30,7 @@ from app.diagnostics import (
 )
 from app.k8s_client import AsyncK8sClient, WatchExpiredError
 from app.k8s_parser import ParsedNode, ParsedPod, parse_k8s_node, parse_k8s_pod
-from app.manifests import render_node, render_pod, render_workload
+from app.manifests import render_node, render_pod, render_scheduling_object, render_workload
 from app.metrics import (
     StaticClusterMetrics,
     compose_cluster_metrics,
@@ -702,6 +702,16 @@ class ClusterStateManager:
         if raw is None:
             raise HTTPException(status_code=404, detail=f"Pod '{name}' not found in cluster state")
         return render_pod(raw, include_managed_fields)
+
+    def yaml_for_scheduling_object(
+        self, workload_id: str, api_version: str, kind: str, name: str, include_managed_fields: bool = False
+    ) -> YamlManifestResponse:
+        scheduling = self._workload_scheduling.get(workload_id)
+        if scheduling and workload_id in self._workloads_by_id:
+            for obj in scheduling.related_objects:
+                if (obj["apiVersion"], obj["kind"], object_meta(obj)["name"]) == (api_version, kind, name):
+                    return render_scheduling_object(obj, include_managed_fields)
+        raise HTTPException(status_code=404, detail=f"{kind} '{name}' is not available for workload '{workload_id}'")
 
     async def _fetch_workload_owners(
         self, raw_pods: list[dict[str, Any]], *, strict: bool = False

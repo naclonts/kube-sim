@@ -145,6 +145,13 @@ def create_app(state_manager: ClusterStateManager | None = None) -> FastAPI:
     ) -> YamlManifestResponse:
         return await _mgr(request).yaml_for_workload(workload_id, include_managed_fields)
 
+    @app.get("/api/yaml/workload/{workload_id}/related", response_model=YamlManifestResponse)
+    async def get_related_workload_yaml(
+        workload_id: str, request: Request, api_version: str, kind: str, name: str,
+        include_managed_fields: bool = False,
+    ) -> YamlManifestResponse:
+        return _mgr(request).yaml_for_scheduling_object(workload_id, api_version, kind, name, include_managed_fields)
+
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket) -> None:
         mgr: ClusterStateManager = websocket.app.state.manager

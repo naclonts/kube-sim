@@ -21,6 +21,11 @@ _HIGHLIGHT_PATHS = [
     "spec.schedulingPolicy",
     "spec.podGroupTemplates",
     "spec.podSets",
+    "spec.queueName",
+    "spec.clusterQueue",
+    "spec.resourceGroups",
+    "spec.nodeLabels",
+    "spec.nodeTaints",
     "spec.nodeSelector",
     "spec.affinity",
     "spec.tolerations",
@@ -76,6 +81,18 @@ def render_pod(raw: dict[str, Any], include_managed_fields: bool) -> YamlManifes
     return YamlManifestResponse(
         kind="Pod",
         name=meta.get("name", ""),
+        namespace=meta.get("namespace"),
+        yaml=_dump(doc),
+        highlights=_highlights([doc]),
+    )
+
+
+def render_scheduling_object(raw: dict[str, Any], include_managed_fields: bool) -> YamlManifestResponse:
+    doc = _sanitize(raw, raw["kind"], include_managed_fields)
+    meta = doc["metadata"]
+    return YamlManifestResponse(
+        kind=doc["kind"],
+        name=meta["name"],
         namespace=meta.get("namespace"),
         yaml=_dump(doc),
         highlights=_highlights([doc]),

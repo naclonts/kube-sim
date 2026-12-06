@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from app.config import WORKLOAD_NAMESPACE
 from app.k8s_parser import ParsedPod, parse_controller_templates, parse_cpu_cores, parse_mig_profile_spec
-from app.schemas import ControllerKind, QueueSummary, SchedulingStrategyId, SchedulingStrategyInfo
+from app.schemas import (
+    ControllerKind,
+    PodSetSchedulingAssignment,
+    QueueSummary,
+    SchedulingCondition,
+    SchedulingObjectRef,
+    SchedulingStrategyId,
+    SchedulingStrategyInfo,
+    WorkloadSchedulingDetails,
+)
 
 NATIVE_API = "scheduling.k8s.io/v1alpha2"
 KUEUE_API = "kueue.x-k8s.io/v1beta2"
@@ -33,6 +42,7 @@ RESOURCES = {
     "admissions": (f"/apis/{KUEUE_API}/{_NAMESPACE}/workloads", KUEUE_API, "Workload"),
     "queues": (f"/apis/{KUEUE_API}/clusterqueues", KUEUE_API, "ClusterQueue"),
     "localqueues": (f"/apis/{KUEUE_API}/{_NAMESPACE}/localqueues", KUEUE_API, "LocalQueue"),
+    "flavors": (f"/apis/{KUEUE_API}/resourceflavors", KUEUE_API, "ResourceFlavor"),
 }
 CONTROLLER_COLLECTIONS = ("jobs", "jobsets", "deployments")
 
@@ -83,6 +93,8 @@ class WorkloadScheduling:
     controller: dict[str, Any] | None = None
     podgroup: dict[str, Any] | None = None
     admission: dict[str, Any] | None = None
+    related_objects: list[dict[str, Any]] = field(default_factory=list)
+    details: WorkloadSchedulingDetails | None = None
 
 
 def _workload_id(controller: dict[str, Any]) -> str:
@@ -190,6 +202,7 @@ def build_scheduling_state(
         if state.podgroup:
             state.strategy = "k8s-native"
             _set_native_status(state)
+        _attach_scheduling_details(state, resources)
         preempted_pod = preempted_by_workload.get(workload_id)
         if preempted_pod and state.admission_status != "Preempted":
             state.admission_status = "Preempted"
@@ -247,6 +260,79 @@ def _set_native_status(state: WorkloadScheduling) -> None:
         scheduled = _conditions(group).get("PodGroupScheduled", {})
         state.admission_status = "GangScheduled" if _status(scheduled, "true") else "GangWaiting"
         state.message = scheduled.get("message") or scheduled.get("reason")
+
+
+def _attach_scheduling_details(
+    state: WorkloadScheduling, resources: dict[str, dict[str, dict[str, Any]]]
+) -> None:
+    if not (state.admission or state.queue_name or state.podgroup):
+        return
+
+    admission_status = (state.admission or {}).get("status") or {}
+    admission = admission_status.get("admission") or {}
+    local_queue = resources.get("localqueues", {}).get(state.queue_name or "")
+    cluster_queue_name = admission.get("clusterQueue") or ((local_queue or {}).get("spec") or {}).get("clusterQueue")
+    cluster_queue = resources.get("queues", {}).get(cluster_queue_name or "")
+    objects = [state.controller, state.admission, local_queue, cluster_queue, state.podgroup]
+    assignments = []
+    flavor_names: set[str] = set()
+    for assignment in admission.get("podSetAssignments") or []:
+        flavors = assignment.get("flavors") or {}
+        topology = assignment.get("topologyAssignment") or {}
+        assignments.append(PodSetSchedulingAssignment(
+            name=assignment["name"],
+            flavors=flavors,
+            topologyLevels=topology.get("levels") or [],
+            topologyDomains=_topology_domains(topology),
+        ))
+        flavor_names.update(flavors.values())
+    objects.extend(resources.get("flavors", {}).get(name) for name in sorted(flavor_names))
+
+    refs = []
+    for obj in objects:
+        if not obj:
+            continue
+        meta = object_meta(obj)
+        if obj.get("apiVersion") and obj.get("kind") and meta.get("name"):
+            state.related_objects.append(obj)
+            refs.append(SchedulingObjectRef(
+                apiVersion=obj["apiVersion"], kind=obj["kind"], name=meta["name"],
+                namespace=meta.get("namespace"),
+            ))
+    conditions = _conditions(state.admission or state.podgroup or {})
+    if conditions or assignments or refs:
+        state.details = WorkloadSchedulingDetails(
+            conditions=[
+                SchedulingCondition(type=name, status=c["status"], reason=c.get("reason"), message=c.get("message"))
+                for name, c in conditions.items() if c.get("status")
+            ],
+            assignments=assignments,
+            objects=refs,
+        )
+
+
+def _topology_domains(topology: dict[str, Any]) -> list[dict[str, Any]]:
+    if "domains" in topology:
+        return topology["domains"]
+    domains = []
+    for topology_slice in topology.get("slices") or []:
+        domain_count = topology_slice["domainCount"]
+        pod_counts = topology_slice["podCounts"]
+        counts = pod_counts.get("individual") or [pod_counts.get("universal")] * domain_count
+        values_per_level = []
+        for level in topology_slice["valuesPerLevel"]:
+            if "universal" in level:
+                values_per_level.append([level["universal"]] * domain_count)
+            else:
+                individual = level["individual"]
+                prefix = individual.get("prefix", "")
+                suffix = individual.get("suffix", "")
+                values_per_level.append([f"{prefix}{root}{suffix}" for root in individual["roots"]])
+        domains.extend(
+            {"count": count, "values": list(values)}
+            for count, values in zip(counts, zip(*values_per_level))
+        )
+    return domains
 
 
 def _gpu_weight(resource: str) -> float:

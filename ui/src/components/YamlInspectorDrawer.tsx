@@ -112,6 +112,7 @@ export function YamlInspectorDrawer() {
   const [error, setError] = useState<string | null>(null);
   const [managed, setManaged] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [commandCopied, setCommandCopied] = useState(false);
   const [query, setQuery] = useState("");
   const [flash, setFlash] = useState<number | null>(null);
   const lineRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -121,13 +122,19 @@ export function YamlInspectorDrawer() {
     setManifest(null);
     setError(null);
     setQuery("");
+    setCommandCopied(false);
     if (offline) {
-      setManifest(synthesizeOffline(target));
+      setLoading(false);
+      if (target.related) {
+        setError("Related object YAML is unavailable in offline preview.");
+      } else {
+        setManifest(synthesizeOffline(target));
+      }
       return;
     }
     const ac = new AbortController();
     setLoading(true);
-    fetchYaml(target.kind, target.name, managed, ac.signal)
+    fetchYaml(target.kind, target.name, managed, ac.signal, target.related)
       .then(setManifest)
       .catch((e: unknown) => {
         if (!ac.signal.aborted) setError(e instanceof Error ? e.message : "Failed to load YAML");
@@ -165,14 +172,22 @@ export function YamlInspectorDrawer() {
 
   if (!target) return null;
 
+  const related = target.related;
+  const name = related?.name ?? target.name;
+  const kindBadge = related ? `${related.apiVersion}/${related.kind}` : resolveKindBadge(target.kind, manifest);
+  const namespace = related?.namespace ?? manifest?.namespace;
+  const command = related?.kind === "Workload" && related.apiVersion.startsWith("kueue.x-k8s.io/") && namespace
+    ? `kubectl -n ${namespace} describe workloads.kueue.x-k8s.io ${name}`
+    : null;
+
   return (
-    <div role="dialog" aria-label={`YAML Inspector: ${target.name}`} className="fixed inset-y-0 right-0 z-50 w-full max-w-2xl border-l border-slate-600 bg-panel-950 shadow-2xl flex flex-col">
+    <div role="dialog" aria-label={`YAML Inspector: ${name}`} className="fixed inset-y-0 right-0 z-50 w-full max-w-2xl border-l border-slate-600 bg-panel-950 shadow-2xl flex flex-col">
       <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <FileCode2 className="h-4 w-4 text-amber-300 shrink-0" />
-          <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">{resolveKindBadge(target.kind, manifest)}</span>
-          <h2 className="truncate font-mono text-sm font-bold text-slate-100">{target.name}</h2>
-          {manifest?.namespace && <span className="font-mono text-[10px] text-slate-500">ns/{manifest.namespace}</span>}
+          <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">{kindBadge}</span>
+          <h2 className="truncate font-mono text-sm font-bold text-slate-100">{name}</h2>
+          {namespace && <span className="font-mono text-[10px] text-slate-500">ns/{namespace}</span>}
         </div>
         <div className="flex items-center gap-1.5">
           <label className="flex items-center gap-1 font-mono text-[10px] text-slate-400">
@@ -190,6 +205,19 @@ export function YamlInspectorDrawer() {
       </div>
 
       <div className="space-y-2 border-b border-slate-800 px-4 py-2">
+        {command && (
+          <button type="button" title={command} onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(command);
+              setCommandCopied(true);
+            } catch {
+              /* clipboard unavailable */
+            }
+          }} className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-200 hover:bg-slate-800">
+            {commandCopied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+            {commandCopied ? "Copied command" : "Copy kubectl command"}
+          </button>
+        )}
         <div className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-900 px-2 py-1">
           <Search className="h-3 w-3 text-slate-500" />
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search YAML..." className="w-full bg-transparent font-mono text-[11px] text-slate-200 outline-none" />
