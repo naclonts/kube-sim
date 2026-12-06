@@ -4,7 +4,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export KWOK_WORKDIR="${REPO_ROOT}/.kwok"
 export PATH="${REPO_ROOT}/bin:${PATH}"
-export KUBECONFIG="${KUBECONFIG:-${REPO_ROOT}/.kwok/clusters/kube-sim/kubeconfig.yaml}"
+KWOK_KUBECONFIG="$("${REPO_ROOT}/scripts/cluster.sh" kubeconfig)"
+export KUBECONFIG="${KUBECONFIG:-${KWOK_KUBECONFIG}}"
 export UV_CACHE_DIR="${REPO_ROOT}/.cache/uv"
 export npm_config_cache="${REPO_ROOT}/.cache/npm"
 
@@ -17,6 +18,24 @@ KEEP_CLUSTER="${KEEP_CLUSTER:-0}"
 BACKEND_PID=""
 UI_PID=""
 CLEANED_UP=0
+
+sync_default_kubeconfig() (
+  local config current_context merged
+  config="$(realpath -m -- "$1")" || return 1
+  mkdir -p "$(dirname "${config}")" || return 1
+  current_context="$(kubectl --kubeconfig "${config}" config view -o jsonpath='{.current-context}')" || return 1
+  merged="$(mktemp "${config}.XXXXXX")" || return 1
+  trap 'rm -f -- "${merged}"' EXIT
+
+  # The first file wins for the KWOK entries. Keep the existing context selection.
+  KUBECONFIG="${KWOK_KUBECONFIG}:${config}" kubectl config view --merge --raw > "${merged}" || return 1
+  if [[ -n "${current_context}" ]]; then
+    kubectl --kubeconfig "${merged}" config set current-context "${current_context}" >/dev/null || return 1
+  fi
+  if ! cmp -s "${merged}" "${config}"; then
+    mv -f -- "${merged}" "${config}" || return 1
+  fi
+)
 
 cleanup() {
   if [[ "${CLEANED_UP}" -eq 1 ]]; then
@@ -77,6 +96,9 @@ fi
 
 # 3. Start or resume KWOK cluster
 "${REPO_ROOT}/scripts/cluster.sh" up
+if ! sync_default_kubeconfig "${HOME}/.kube/config"; then
+  printf '[run] Could not update the default kubeconfig. Use kubectl --kubeconfig %q\n' "${KWOK_KUBECONFIG}" >&2
+fi
 
 # 4. Seed a new cluster or force a reseed
 NODE_COUNT="$(kubectl --kubeconfig "${KUBECONFIG}" get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')"

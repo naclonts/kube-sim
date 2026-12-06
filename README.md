@@ -52,6 +52,8 @@ make run
 ```
 Open **`http://127.0.0.1:5173`** in your browser. Press **`Ctrl+C`** (or run `make stop` from another terminal) to cleanly stop the UI, backend, and KWOK control-plane processes.
 
+`make run` refreshes the `kwok-kube-sim` entry in `~/.kube/config` on each launch. If you already have a different active context, use `kubectl --context kwok-kube-sim get nodes` to query the simulator.
+
 To launch or force-reseed with a specific scenario preset:
 ```bash
 make run PRESET=fragmented-hotspot RESEED=1
@@ -74,7 +76,7 @@ Use `make run PRESET=empty RESEED=1` to start with a fresh empty scenario from t
 make install-kwok
 make cluster-up
 ```
-This downloads `kwokctl` and `kwok` (`v0.8.0`, `linux/amd64`) into `./bin/`, starts the `kube-sim` cluster using `--runtime=binary` (no Docker daemon required), ensures namespace `kube-sim-workloads` exists, and writes the kubeconfig to `./.kwok/clusters/kube-sim/kubeconfig`.
+This downloads `kwokctl` and `kwok` (`v0.8.0`, `linux/amd64`) into `./bin/`, starts the `kube-sim` cluster using Docker, ensures namespace `kube-sim-workloads` exists, and writes the host kubeconfig to `./.kwok/clusters/kube-sim/kubeconfig.yaml`.
 
 #### 2. Seed a Cluster Scenario
 ```bash
@@ -90,7 +92,7 @@ make seed PRESET=stress-5000
 
 Inspect live Kubernetes nodes and scheduler decisions directly with `kubectl`:
 ```bash
-export KUBECONFIG="$PWD/.kwok/clusters/kube-sim/kubeconfig"
+export KUBECONFIG="$(./scripts/cluster.sh kubeconfig)"
 kubectl get nodes -L kube-sim.io/node-pool,nvidia.com/gpu.product,kube-sim.io/spine | head -n 20
 kubectl -n kube-sim-workloads get pods -o wide | head -n 30
 ```
