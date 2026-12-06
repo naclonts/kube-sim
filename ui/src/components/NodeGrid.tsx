@@ -3,6 +3,7 @@ import { FlaskConical, Loader2, ServerOff } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { clusterStore, useClusterStore } from "../store/clusterStore";
 import { NODE_FIT_META } from "../utils/format";
+import { AddNodeForm } from "./AddNodeForm";
 import { NodeCard } from "./NodeCard";
 import { NodeFilterBar } from "./NodeFilterBar";
 
@@ -183,6 +184,7 @@ export function NodeGrid() {
 
   return (
     <div className="flex flex-col flex-1 min-h-0 min-w-0 bg-panel-950 bg-grid-subtle">
+      <AddNodeForm />
       <NodeFilterBar
         totalNodes={nodes.length}
         filteredCount={filteredNodes.length}
@@ -210,16 +212,16 @@ export function NodeGrid() {
               </div>
             ) : (
               <div className="max-w-md rounded-xl border border-slate-800 bg-panel-900/90 p-6 space-y-3 shadow-lg">
-                <ServerOff className="h-9 w-9 text-rose-400 mx-auto" />
+                <ServerOff className={`h-9 w-9 mx-auto ${connectionState === "backend-unreachable" ? "text-rose-400" : "text-cyan-400"}`} />
                 <div className="font-mono text-sm font-bold text-slate-100">
                   {connectionState === "backend-unreachable"
                     ? "Live Backend (:8765) Unreachable"
-                    : "Zero Nodes Currently Registered in Cluster"}
+                    : "No nodes in this scenario"}
                 </div>
                 <p className="text-xs text-slate-400 leading-relaxed">
                   {connectionState === "backend-unreachable"
                     ? "Start the backend bridge on 127.0.0.1:8765 (default live mode), or launch the built-in client-side Offline Simulator Preview to inspect 500–5,000 node topologies immediately."
-                    : "Seed a KWOK scenario preset from the top-right selector (e.g., default-500) to populate nodes and workloads."}
+                    : "Enter a name and choose a type above to add your first node, or apply a scenario preset."}
                 </p>
                 {connectionState === "backend-unreachable" && (
                   <div className="pt-1 flex items-center justify-center gap-2">

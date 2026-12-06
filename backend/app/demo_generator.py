@@ -8,6 +8,108 @@ from typing import Any
 from app.config import WORKLOAD_NAMESPACE
 
 
+_MIG_LAYOUT = [
+    {"gpu": 0, "slices": ["7g.80gb"]},
+    {"gpu": 1, "slices": ["7g.80gb"]},
+    {"gpu": 2, "slices": ["3g.40gb", "3g.40gb"]},
+    {"gpu": 3, "slices": ["3g.40gb", "3g.40gb"]},
+    {"gpu": 4, "slices": ["3g.40gb", "3g.40gb"]},
+    {"gpu": 5, "slices": ["2g.20gb", "2g.20gb", "2g.20gb"]},
+    {"gpu": 6, "slices": ["2g.20gb", "2g.20gb", "2g.20gb"]},
+    {"gpu": 7, "slices": ["1g.10gb"] * 7},
+]
+_MIG_LAYOUT_JSON = json.dumps(_MIG_LAYOUT, separators=(",", ":"))
+_MIG_CAPACITY = {
+    "nvidia.com/mig-7g.80gb": "2",
+    "nvidia.com/mig-3g.40gb": "6",
+    "nvidia.com/mig-2g.20gb": "6",
+    "nvidia.com/mig-1g.10gb": "7",
+}
+
+_NODE_POOLS: dict[str, dict[str, Any]] = {
+    "h100-whole": dict(
+        network_tier="infiniband-ndr",
+        cpu="192",
+        memory="1536Gi",
+        gpu_product="NVIDIA-H100-80GB",
+        gpu_memory="81920",
+        gpu_count=8,
+        gpu_mode="whole",
+        mig_strategy="none",
+        nvlink_domain_size=8,
+        hourly_cost="32.80",
+        ext_resources={"nvidia.com/gpu": "8"},
+    ),
+    "a100-whole": dict(
+        network_tier="infiniband-ndr",
+        cpu="128",
+        memory="1024Gi",
+        gpu_product="NVIDIA-A100-80GB",
+        gpu_memory="81920",
+        gpu_count=8,
+        gpu_mode="whole",
+        mig_strategy="none",
+        nvlink_domain_size=4,
+        hourly_cost="19.20",
+        ext_resources={"nvidia.com/gpu": "8"},
+    ),
+    "a100-mig": dict(
+        network_tier="roce-400g",
+        cpu="128",
+        memory="1024Gi",
+        gpu_product="NVIDIA-A100-80GB",
+        gpu_memory="81920",
+        gpu_count=8,
+        gpu_mode="mig",
+        mig_strategy="mixed",
+        nvlink_domain_size=1,
+        hourly_cost="19.20",
+        ext_resources=_MIG_CAPACITY,
+        annotations={"kube-sim.io/mig-layout": _MIG_LAYOUT_JSON},
+    ),
+    "l40s-whole": dict(
+        network_tier="roce-400g",
+        cpu="64",
+        memory="256Gi",
+        gpu_product="NVIDIA-L40S-48GB",
+        gpu_memory="49152",
+        gpu_count=4,
+        gpu_mode="whole",
+        mig_strategy="none",
+        nvlink_domain_size=2,
+        hourly_cost="7.60",
+        ext_resources={"nvidia.com/gpu": "4"},
+    ),
+    "l4-shared": dict(
+        network_tier="eth-100g",
+        cpu="32",
+        memory="128Gi",
+        gpu_product="NVIDIA-L4-24GB",
+        gpu_memory="24576",
+        gpu_count=2,
+        gpu_mode="time-sliced",
+        mig_strategy="none",
+        nvlink_domain_size=1,
+        hourly_cost="2.40",
+        ext_resources={"nvidia.com/gpu.shared": "8"},
+        annotations={"kube-sim.io/time-slice-replicas": "4"},
+    ),
+    "cpu-standard": dict(
+        network_tier="eth-100g",
+        cpu="128",
+        memory="512Gi",
+        gpu_product="NONE",
+        gpu_memory="0",
+        gpu_count=0,
+        gpu_mode="none",
+        mig_strategy="none",
+        nvlink_domain_size=0,
+        hourly_cost="1.80",
+        ext_resources={},
+    ),
+}
+
+
 def _make_raw_node(
     *,
     name: str,
@@ -69,6 +171,29 @@ def _make_raw_node(
             "conditions": [{"type": "Ready", "status": "True"}],
         },
     }
+
+
+def make_scenario_node(name: str, node_pool: str) -> dict[str, Any]:
+    """Build an unoccupied node from the standard simulator hardware pools."""
+    hardware = _NODE_POOLS[node_pool]
+    domain_size = hardware["nvlink_domain_size"]
+    node = _make_raw_node(
+        name=name,
+        spine="spine-00",
+        rack="rack-s00-r00",
+        node_pool=node_pool,
+        **hardware,
+        extra_labels={
+            "kube-sim.io/managed": "true",
+            "kube-sim.io/free-nvlink4-island": str(domain_size >= 4).lower(),
+            "kube-sim.io/free-nvlink2-island": str(domain_size >= 2).lower(),
+        },
+    )
+    if hardware["gpu_mode"] != "none":
+        node["spec"]["taints"] = [
+            {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"}
+        ]
+    return node
 
 
 def _make_raw_pod(
@@ -186,6 +311,8 @@ def generate_synthetic_cluster(
     override_node_count: int | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """Generate deterministic raw K8s Node and Pod dicts matching ARCHITECTURE.md presets."""
+    if preset_id == "empty":
+        return {}, {}
     if override_node_count is not None:
         total_nodes = max(12, override_node_count)
     elif preset_id == "stress-5000":
@@ -221,24 +348,6 @@ def generate_synthetic_cluster(
         + [("cpu-standard", n_cpu)]
     )
 
-    mig_layout_list = [
-        {"gpu": 0, "slices": ["7g.80gb"]},
-        {"gpu": 1, "slices": ["7g.80gb"]},
-        {"gpu": 2, "slices": ["3g.40gb", "3g.40gb"]},
-        {"gpu": 3, "slices": ["3g.40gb", "3g.40gb"]},
-        {"gpu": 4, "slices": ["3g.40gb", "3g.40gb"]},
-        {"gpu": 5, "slices": ["2g.20gb", "2g.20gb", "2g.20gb"]},
-        {"gpu": 6, "slices": ["2g.20gb", "2g.20gb", "2g.20gb"]},
-        {"gpu": 7, "slices": ["1g.10gb"] * 7},
-    ]
-    mig_layout_json = json.dumps(mig_layout_list, separators=(",", ":"))
-    mig_ext = {
-        "nvidia.com/mig-7g.80gb": "2",
-        "nvidia.com/mig-3g.40gb": "6",
-        "nvidia.com/mig-2g.20gb": "6",
-        "nvidia.com/mig-1g.10gb": "7",
-    }
-
     raw_nodes: dict[str, dict[str, Any]] = {}
     raw_pods: dict[str, dict[str, Any]] = {}
 
@@ -256,24 +365,19 @@ def generate_synthetic_cluster(
             name = f"n-{short_pool}-{local_i:04d}"
             node_idx += 1
 
+            raw_nodes[name] = _make_raw_node(
+                name=name,
+                spine=spine,
+                rack=rack,
+                node_pool=pool_name,
+                **_NODE_POOLS[pool_name],
+                extra_labels=(
+                    {"kube-sim.io/free-nvlink4-island": "false"}
+                    if pool_name == "a100-whole" else None
+                ),
+            )
+
             if pool_name == "h100-whole":
-                raw_nodes[name] = _make_raw_node(
-                    name=name,
-                    spine=spine,
-                    rack=rack,
-                    node_pool=pool_name,
-                    network_tier="infiniband-ndr",
-                    cpu="192",
-                    memory="1536Gi",
-                    gpu_product="NVIDIA-H100-80GB",
-                    gpu_memory="81920",
-                    gpu_count=8,
-                    gpu_mode="whole",
-                    mig_strategy="none",
-                    nvlink_domain_size=8,
-                    hourly_cost="32.80",
-                    ext_resources={"nvidia.com/gpu": "8"},
-                )
                 # Populate realistic running pods leaving scattered 1-2 GPU holes (no full 8-GPU empty node)
                 if is_hotspot or local_i % 3 != 0:
                     p1 = f"pod-h100-{local_i:04d}-a"
@@ -308,24 +412,6 @@ def generate_synthetic_cluster(
 
             elif pool_name == "a100-whole":
                 is_split_node = local_i % 2 == 0
-                raw_nodes[name] = _make_raw_node(
-                    name=name,
-                    spine=spine,
-                    rack=rack,
-                    node_pool=pool_name,
-                    network_tier="infiniband-ndr",
-                    cpu="128",
-                    memory="1024Gi",
-                    gpu_product="NVIDIA-A100-80GB",
-                    gpu_memory="81920",
-                    gpu_count=8,
-                    gpu_mode="whole",
-                    mig_strategy="none",
-                    nvlink_domain_size=4,
-                    hourly_cost="19.20",
-                    ext_resources={"nvidia.com/gpu": "8"},
-                    extra_labels={"kube-sim.io/free-nvlink4-island": "false"},
-                )
                 if is_split_node:
                     # Allocate GPUs 0,1 (island 0) and 4,5 (island 1), leaving 2+2 split!
                     p_split = f"pod-a100-split-{local_i:04d}"
@@ -360,24 +446,6 @@ def generate_synthetic_cluster(
                     )
 
             elif pool_name == "a100-mig":
-                raw_nodes[name] = _make_raw_node(
-                    name=name,
-                    spine=spine,
-                    rack=rack,
-                    node_pool=pool_name,
-                    network_tier="roce-400g",
-                    cpu="128",
-                    memory="1024Gi",
-                    gpu_product="NVIDIA-A100-80GB",
-                    gpu_memory="81920",
-                    gpu_count=8,
-                    gpu_mode="mig",
-                    mig_strategy="mixed",
-                    nvlink_domain_size=1,
-                    hourly_cost="19.20",
-                    ext_resources=mig_ext,
-                    annotations={"kube-sim.io/mig-layout": mig_layout_json},
-                )
                 # Occupy all 6 of the 3g.40gb slices so 3g.40gb requests trigger MIG_PROFILE_MISMATCH
                 for s_i in range(3):
                     pm = f"pod-mig3g-{local_i:04d}-{s_i}"
@@ -410,23 +478,6 @@ def generate_synthetic_cluster(
                 )
 
             elif pool_name == "l40s-whole":
-                raw_nodes[name] = _make_raw_node(
-                    name=name,
-                    spine=spine,
-                    rack=rack,
-                    node_pool=pool_name,
-                    network_tier="roce-400g",
-                    cpu="64",
-                    memory="256Gi",
-                    gpu_product="NVIDIA-L40S-48GB",
-                    gpu_memory="49152",
-                    gpu_count=4,
-                    gpu_mode="whole",
-                    mig_strategy="none",
-                    nvlink_domain_size=2,
-                    hourly_cost="7.60",
-                    ext_resources={"nvidia.com/gpu": "4"},
-                )
                 # Strand remaining 2 GPUs on L40S nodes via heavy CPU consumption (62/64 vCPU used!)
                 pl = f"pod-l40s-{local_i:04d}"
                 raw_pods[pl] = _make_raw_pod(
@@ -444,24 +495,6 @@ def generate_synthetic_cluster(
                 )
 
             elif pool_name == "l4-shared":
-                raw_nodes[name] = _make_raw_node(
-                    name=name,
-                    spine=spine,
-                    rack=rack,
-                    node_pool=pool_name,
-                    network_tier="eth-100g",
-                    cpu="32",
-                    memory="128Gi",
-                    gpu_product="NVIDIA-L4-24GB",
-                    gpu_memory="24576",
-                    gpu_count=2,
-                    gpu_mode="time-sliced",
-                    mig_strategy="none",
-                    nvlink_domain_size=1,
-                    hourly_cost="2.40",
-                    ext_resources={"nvidia.com/gpu.shared": "8"},
-                    annotations={"kube-sim.io/time-slice-replicas": "4"},
-                )
                 for s_i in range(2):
                     ps = f"pod-l4-{local_i:04d}-{s_i}"
                     raw_pods[ps] = _make_raw_pod(
@@ -479,23 +512,6 @@ def generate_synthetic_cluster(
                     )
 
             else:
-                raw_nodes[name] = _make_raw_node(
-                    name=name,
-                    spine=spine,
-                    rack=rack,
-                    node_pool=pool_name,
-                    network_tier="eth-100g",
-                    cpu="128",
-                    memory="512Gi",
-                    gpu_product="NONE",
-                    gpu_memory="0",
-                    gpu_count=0,
-                    gpu_mode="none",
-                    mig_strategy="none",
-                    nvlink_domain_size=0,
-                    hourly_cost="1.80",
-                    ext_resources={},
-                )
                 pc = f"pod-cpu-{local_i:04d}"
                 raw_pods[pc] = _make_raw_pod(
                     name=pc,

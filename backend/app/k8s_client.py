@@ -146,6 +146,25 @@ class AsyncK8sClient:
         rv = str((payload.get("metadata") or {}).get("resourceVersion") or "")
         return items, rv
 
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        params: dict[str, str] | None = None,
+        merge_patch: bool = False,
+        allow_not_found: bool = False,
+    ) -> dict[str, Any] | None:
+        headers = {"Content-Type": "application/merge-patch+json"} if merge_patch else None
+        response = await self._require_client().request(
+            method, path, json=body, params=params, headers=headers
+        )
+        if allow_not_found and response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
     async def get_namespace_active_preset(self, namespace: str) -> str | None:
         """Read kube-sim.io/active-preset annotation from the workload namespace if it exists."""
         client = self._require_client()

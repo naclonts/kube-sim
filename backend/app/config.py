@@ -25,6 +25,12 @@ class PresetSpec:
 
 SCENARIO_PRESETS: tuple[PresetSpec, ...] = (
     PresetSpec(
+        preset_id="empty",
+        title="Empty Cluster",
+        node_count=0,
+        description="Start with no nodes or workloads and add nodes as needed.",
+    ),
+    PresetSpec(
         preset_id="default-500",
         title="Balanced 500-Node Fleet",
         node_count=500,

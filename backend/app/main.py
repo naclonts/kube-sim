@@ -16,6 +16,8 @@ from app.schemas import (
     ClusterSnapshot,
     HealthResponse,
     ScenarioApplyResponse,
+    ScenarioFile,
+    ScenarioNodeCreate,
     ScenariosResponse,
     WorkloadDiagnosis,
     YamlManifestResponse,
@@ -71,6 +73,22 @@ def create_app(state_manager: ClusterStateManager | None = None) -> FastAPI:
     @app.get("/api/scenarios", response_model=ScenariosResponse)
     async def get_scenarios(request: Request) -> ScenariosResponse:
         return _mgr(request).get_scenarios()
+
+    @app.get("/api/scenarios/export", response_model=ScenarioFile)
+    async def export_scenario(request: Request) -> ScenarioFile:
+        return _mgr(request).export_scenario()
+
+    @app.post("/api/scenarios/import", response_model=ClusterSnapshot)
+    async def import_scenario(saved: ScenarioFile, request: Request) -> ClusterSnapshot:
+        return await _mgr(request).import_scenario(saved)
+
+    @app.post("/api/nodes", response_model=ClusterSnapshot)
+    async def create_node(node: ScenarioNodeCreate, request: Request) -> ClusterSnapshot:
+        return await _mgr(request).create_scenario_node(node)
+
+    @app.delete("/api/nodes/{node_name}", response_model=ClusterSnapshot)
+    async def remove_node(node_name: str, request: Request) -> ClusterSnapshot:
+        return await _mgr(request).remove_scenario_node(node_name)
 
     @app.post("/api/scenarios/{preset_id}/apply", response_model=ScenarioApplyResponse)
     @app.post("/api/scenarios/{preset_id}", response_model=ScenarioApplyResponse)

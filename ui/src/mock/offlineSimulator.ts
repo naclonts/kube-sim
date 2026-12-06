@@ -6,6 +6,7 @@ import type {
   NodeFitCode,
   NodeFitEvaluation,
   NodeSnapshot,
+  NodeType,
   NodeUtilTuple,
   ScenarioPresetInfo,
   SkuBreakdown,
@@ -14,6 +15,12 @@ import type {
 } from "../types/cluster";
 
 export const OFFLINE_PRESETS: ScenarioPresetInfo[] = [
+  {
+    presetId: "empty",
+    title: "Empty Cluster",
+    nodeCount: 0,
+    description: "Start with no nodes or workloads and build a small scenario.",
+  },
   {
     presetId: "default-500",
     title: "Balanced Fleet (500 Nodes)",
@@ -276,8 +283,345 @@ export function computeClusterMetricsFromNodes(
   };
 }
 
+function buildOfflineNode(
+  name: string,
+  nodePool: NodeType,
+  spine: string,
+  rack: string,
+  seed?: {
+    index: number;
+    isHotspot: boolean;
+    rng: () => number;
+    runningProfileChoices: string[];
+  }
+): NodeSnapshot {
+  const populated = seed !== undefined;
+  const {
+    index: i,
+    isHotspot,
+    rng,
+    runningProfileChoices,
+  } = seed ?? { index: 0, isHotspot: false, rng: () => 0, runningProfileChoices: [] };
+
+  let gpuProduct = "NVIDIA-H100-80GB";
+  let gpuMode: NodeSnapshot["gpuMode"] = "whole";
+  let migStrategy = "none";
+  let physicalGpuCount = 8;
+  let nvlinkDomainSize = 8;
+  let cpuCapacityCores = 192;
+  let ramCapacityMiB = 1536 * 1024;
+  let hourlyCostUsd = 32.8;
+  let networkTier = "infiniband-ndr";
+
+  if (nodePool === "a100-whole") {
+    gpuProduct = "NVIDIA-A100-80GB";
+    physicalGpuCount = 8;
+    nvlinkDomainSize = 4;
+    cpuCapacityCores = 128;
+    ramCapacityMiB = 1024 * 1024;
+    hourlyCostUsd = 19.2;
+    networkTier = "infiniband-ndr";
+  } else if (nodePool === "a100-mig") {
+    gpuProduct = "NVIDIA-A100-80GB";
+    gpuMode = "mig";
+    migStrategy = "mixed";
+    physicalGpuCount = 8;
+    nvlinkDomainSize = 1;
+    cpuCapacityCores = 128;
+    ramCapacityMiB = 1024 * 1024;
+    hourlyCostUsd = 19.2;
+    networkTier = "roce-400g";
+  } else if (nodePool === "l40s-whole") {
+    gpuProduct = "NVIDIA-L40S-48GB";
+    physicalGpuCount = 4;
+    nvlinkDomainSize = 2;
+    cpuCapacityCores = 64;
+    ramCapacityMiB = 256 * 1024;
+    hourlyCostUsd = 7.6;
+    networkTier = "roce-400g";
+  } else if (nodePool === "l4-shared") {
+    gpuProduct = "NVIDIA-L4-24GB";
+    gpuMode = "time-sliced";
+    physicalGpuCount = 2;
+    nvlinkDomainSize = 1;
+    cpuCapacityCores = 32;
+    ramCapacityMiB = 128 * 1024;
+    hourlyCostUsd = 2.4;
+    networkTier = "eth-100g";
+  } else if (nodePool === "cpu-standard") {
+    gpuProduct = "NONE";
+    gpuMode = "none";
+    physicalGpuCount = 0;
+    nvlinkDomainSize = 0;
+    cpuCapacityCores = 128;
+    ramCapacityMiB = 512 * 1024;
+    hourlyCostUsd = 1.8;
+    networkTier = "eth-100g";
+  }
+
+  const gpuLines: GpuLine[] = [];
+  let podCount = 0;
+
+  if (gpuMode === "whole") {
+    // Seed realistic post-churn holes & NVLink splits
+    const leaveFree = isHotspot
+      ? physicalGpuCount === 8
+        ? (i % 3) + 1 // 1..3 free GPUs scattered across H100/A100
+        : i % 2 === 0
+          ? 2 // L40S free GPUs stranded by CPU
+          : 1
+      : rng() < 0.35
+        ? 0
+        : rng() < 0.75
+          ? (i % 2) + 1
+          : 4;
+
+    const nvlinkSplit =
+      nodePool === "a100-whole" && (isHotspot ? i % 2 === 0 : i % 4 === 0);
+
+    for (let g = 0; g < physicalGpuCount; g++) {
+      const domainId = nvlinkDomainSize > 0 ? Math.floor(g / nvlinkDomainSize) : g;
+      let allocated = populated && g < physicalGpuCount - leaveFree;
+      if (populated && nvlinkSplit) {
+        // 2 allocated + 2 free in island 0, 2 allocated + 2 free in island 1 -> 4 free total, 0 contiguous 4-GPU island!
+        allocated = g % 4 < 2;
+      }
+      const utilProfile = allocated
+        ? runningProfileChoices[(i + g) % runningProfileChoices.length]
+        : null;
+      const targets = profileTargets(utilProfile, i * 0.3 + g * 0.7, 1);
+      const vramCap = gpuProduct === "NVIDIA-L40S-48GB" ? 49152 : 81920;
+      const wlId = allocated ? `wl-run-${nodePool.split("-")[0]}-${(i * 3 + g) % 64}` : null;
+      if (allocated && g % 2 === 0) podCount++;
+      gpuLines.push({
+        lineId: `gpu-${g}`,
+        physicalGpuIndex: g,
+        nvlinkDomainId: domainId,
+        profile: "whole",
+        gpuEquivalent: 1.0,
+        vramCapacityMiB: vramCap,
+        allocated,
+        podName: wlId ? `${wlId}-0` : null,
+        workloadId: wlId,
+        workloadType:
+          utilProfile === "idle-hoarder" ? "notebook-interactive" : "pretraining",
+        utilProfile,
+        computeUtilPct: allocated ? Math.round(targets.compute * 10) / 10 : 0,
+        vramAllocatedMiB: allocated ? vramCap : 0,
+        vramUtilPct: allocated ? Math.round(targets.vram * 10) / 10 : 0,
+      });
+    }
+  } else if (gpuMode === "mig") {
+    // 8 physical A100 GPUs: GPUs 0..3 split into 2x 3g.40gb, GPUs 4..7 split into 4x 1g.10gb (compact realistic)
+    for (let g = 0; g < 8; g++) {
+      const slices = g < 4 ? ["3g.40gb", "3g.40gb"] : ["2g.20gb", "2g.20gb", "1g.10gb"];
+      for (let s = 0; s < slices.length; s++) {
+        const prof = slices[s];
+        const eq = prof === "3g.40gb" ? 0.4286 : prof === "2g.20gb" ? 0.2857 : 0.1429;
+        const vramCap = prof === "3g.40gb" ? 40960 : prof === "2g.20gb" ? 20480 : 10240;
+        // Exhaust 3g.40gb slices while leaving 1g.10gb slices free -> MIG_PROFILE_MISMATCH
+        const allocated = populated && (prof === "3g.40gb" || rng() < 0.62);
+        const utilProfile = allocated
+          ? runningProfileChoices[(i + g + s) % runningProfileChoices.length]
+          : null;
+        const targets = profileTargets(utilProfile, i * 0.2 + s, 1);
+        const wlId = allocated ? `wl-mig-srv-${(i + s) % 40}` : null;
+        if (allocated) podCount++;
+        gpuLines.push({
+          lineId: `gpu-${g}/mig-${s}`,
+          physicalGpuIndex: g,
+          nvlinkDomainId: g,
+          profile: prof,
+          gpuEquivalent: eq,
+          vramCapacityMiB: vramCap,
+          allocated,
+          podName: wlId ? `${wlId}-${s}` : null,
+          workloadId: wlId,
+          workloadType: "inference-realtime",
+          utilProfile,
+          computeUtilPct: allocated ? Math.round(targets.compute * 10) / 10 : 0,
+          vramAllocatedMiB: allocated ? vramCap : 0,
+          vramUtilPct: allocated ? Math.round(targets.vram * 10) / 10 : 0,
+        });
+      }
+    }
+  } else if (gpuMode === "time-sliced") {
+    for (let g = 0; g < 2; g++) {
+      for (let s = 0; s < 4; s++) {
+        const allocated = populated && rng() < 0.72;
+        const utilProfile = allocated
+          ? s % 2 === 0
+            ? "bursty-inference"
+            : "idle-hoarder"
+          : null;
+        const targets = profileTargets(utilProfile, i * 0.4 + s, 1);
+        const wlId = allocated ? `wl-nb-shared-${(i + s) % 35}` : null;
+        if (allocated) podCount++;
+        gpuLines.push({
+          lineId: `gpu-${g}/slice-${s}`,
+          physicalGpuIndex: g,
+          nvlinkDomainId: g,
+          profile: "shared-1/4",
+          gpuEquivalent: 0.25,
+          vramCapacityMiB: 6144,
+          allocated,
+          podName: wlId ? `${wlId}-0` : null,
+          workloadId: wlId,
+          workloadType: "notebook-interactive",
+          utilProfile,
+          computeUtilPct: allocated ? Math.round(targets.compute * 10) / 10 : 0,
+          vramAllocatedMiB: allocated ? 6144 : 0,
+          vramUtilPct: allocated ? Math.round(targets.vram * 10) / 10 : 0,
+        });
+      }
+    }
+  }
+
+  let totalGpuEquivalents = 0;
+  let allocatedGpuEquivalents = 0;
+  let freeWholeGpus = 0;
+  let weightedCompute = 0;
+  let weightedVram = 0;
+  let idleHoardedCount = 0;
+
+  for (let j = 0; j < gpuLines.length; j++) {
+    const gl = gpuLines[j];
+    totalGpuEquivalents += gl.gpuEquivalent;
+    if (gl.allocated) {
+      allocatedGpuEquivalents += gl.gpuEquivalent;
+      weightedCompute += gl.computeUtilPct * gl.gpuEquivalent;
+      weightedVram += gl.vramUtilPct * gl.gpuEquivalent;
+      if (gl.computeUtilPct < 15) idleHoardedCount++;
+    } else if (gl.profile === "whole") {
+      freeWholeGpus += 1;
+    }
+  }
+
+  const freeGpuEquivalents = Math.max(0, totalGpuEquivalents - allocatedGpuEquivalents);
+
+  // Simulate CPU/RAM stranding on a subset of L40S and H100 nodes
+  const strandedHost =
+    populated &&
+    freeGpuEquivalents >= 1 &&
+    ((nodePool === "l40s-whole" && (isHotspot ? i % 2 === 0 : i % 3 === 0)) ||
+      (nodePool === "h100-whole" && i % 11 === 0));
+
+  const allocRatio = !populated
+    ? 0
+    : gpuMode === "none"
+      ? 0.78
+      : strandedHost
+        ? 0.97
+        : Math.min(
+            0.92,
+            0.22 +
+              (totalGpuEquivalents > 0
+                ? (allocatedGpuEquivalents / totalGpuEquivalents) * 0.62
+                : 0.5)
+          );
+
+  const cpuAllocatedCores = Math.min(
+    cpuCapacityCores,
+    strandedHost
+      ? cpuCapacityCores - 2
+      : Math.round(cpuCapacityCores * allocRatio)
+  );
+  const ramAllocatedMiB = Math.min(
+    ramCapacityMiB,
+    strandedHost && i % 4 === 0
+      ? ramCapacityMiB - 8 * 1024
+      : Math.round(ramCapacityMiB * (allocRatio * 0.94))
+  );
+
+  const cpuUtilPct =
+    Math.round(
+      Math.min(
+        99,
+        (cpuAllocatedCores / cpuCapacityCores) * (strandedHost ? 95 : 74)
+      ) * 10
+    ) / 10;
+  const ramUtilPct =
+    Math.round(
+      Math.min(
+        98,
+        (ramAllocatedMiB / ramCapacityMiB) * (strandedHost ? 91 : 79)
+      ) * 10
+    ) / 10;
+
+  const freeCpu = cpuCapacityCores - cpuAllocatedCores;
+  const freeRam = ramCapacityMiB - ramAllocatedMiB;
+  const isStrandedByCpuOrRam =
+    freeGpuEquivalents > 0 && (freeCpu < 4 || freeRam < 16 * 1024);
+  const isFragmented =
+    !isStrandedByCpuOrRam &&
+    gpuMode === "whole" &&
+    freeWholeGpus > 0 &&
+    freeWholeGpus < physicalGpuCount &&
+    freeWholeGpus <= 4;
+
+  if (populated && gpuMode === "none") {
+    podCount = 6;
+  }
+
+  return {
+    name,
+    simulatorManaged: true,
+    spine,
+    rack,
+    zone: "us-sim-1a",
+    nodePool,
+    networkTier,
+    gpuProduct,
+    gpuMode,
+    migStrategy,
+    physicalGpuCount,
+    nvlinkDomainSize,
+    hourlyCostUsd,
+    ready: true,
+    cpuCapacityCores,
+    cpuAllocatedCores,
+    cpuUtilPct,
+    ramCapacityMiB,
+    ramAllocatedMiB,
+    ramUtilPct,
+    gpuLines,
+    totalGpuEquivalents: Math.round(totalGpuEquivalents * 100) / 100,
+    allocatedGpuEquivalents: Math.round(allocatedGpuEquivalents * 100) / 100,
+    freeGpuEquivalents: Math.round(freeGpuEquivalents * 100) / 100,
+    freeWholeGpus,
+    avgGpuComputeUtilPct:
+      totalGpuEquivalents > 0
+        ? Math.round((weightedCompute / totalGpuEquivalents) * 10) / 10
+        : 0,
+    avgGpuVramUtilPct:
+      totalGpuEquivalents > 0
+        ? Math.round((weightedVram / totalGpuEquivalents) * 10) / 10
+        : 0,
+    isFragmented,
+    isStrandedByCpuOrRam,
+    isIdleHoarded: idleHoardedCount > 0,
+    podCount: populated ? Math.max(1, podCount) : 0,
+  };
+}
+
+export function createOfflineNode(name: string, type: NodeType): NodeSnapshot {
+  return buildOfflineNode(name, type, "spine-00", "rack-s00-r00");
+}
+
 export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
   const nowMs = Date.now();
+  if (presetId === "empty") {
+    return {
+      seq: 1,
+      timestampMs: nowMs,
+      clusterConnected: false,
+      activePreset: presetId,
+      seedingInProgress: false,
+      metrics: computeClusterMetricsFromNodes([], []),
+      nodes: [],
+      workloads: [],
+    };
+  }
   const isHotspot = presetId === "fragmented-hotspot";
   const nodeCount =
     presetId === "stress-5000" ? 5000 : presetId === "stress-2500" ? 2500 : 500;
@@ -322,7 +666,7 @@ export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
     const rack = `rack-s${String(spineIdx).padStart(2, "0")}-r${String(rackLocalIdx).padStart(2, "0")}`;
 
     const ratio = (i % 50) / 50;
-    let nodePool = "h100-whole";
+    let nodePool: NodeType = "h100-whole";
     if (ratio < 0.24) nodePool = "h100-whole";
     else if (ratio < 0.44) nodePool = "a100-whole";
     else if (ratio < 0.6) nodePool = "a100-mig";
@@ -331,302 +675,12 @@ export function generateOfflineSnapshot(presetId: string): ClusterSnapshot {
     else nodePool = "cpu-standard";
 
     const name = `kwok-${nodePool.split("-")[0]}-${String(i).padStart(4, "0")}`;
-    let gpuProduct = "NVIDIA-H100-80GB";
-    let gpuMode: NodeSnapshot["gpuMode"] = "whole";
-    let migStrategy = "none";
-    let physicalGpuCount = 8;
-    let nvlinkDomainSize = 8;
-    let cpuCapacityCores = 192;
-    let ramCapacityMiB = 1536 * 1024;
-    let hourlyCostUsd = 32.8;
-    let networkTier = "infiniband-ndr";
-
-    if (nodePool === "a100-whole") {
-      gpuProduct = "NVIDIA-A100-80GB";
-      physicalGpuCount = 8;
-      nvlinkDomainSize = 4;
-      cpuCapacityCores = 128;
-      ramCapacityMiB = 1024 * 1024;
-      hourlyCostUsd = 19.2;
-      networkTier = "infiniband-ndr";
-    } else if (nodePool === "a100-mig") {
-      gpuProduct = "NVIDIA-A100-80GB";
-      gpuMode = "mig";
-      migStrategy = "mixed";
-      physicalGpuCount = 8;
-      nvlinkDomainSize = 1;
-      cpuCapacityCores = 128;
-      ramCapacityMiB = 1024 * 1024;
-      hourlyCostUsd = 19.2;
-      networkTier = "roce-400g";
-    } else if (nodePool === "l40s-whole") {
-      gpuProduct = "NVIDIA-L40S-48GB";
-      physicalGpuCount = 4;
-      nvlinkDomainSize = 2;
-      cpuCapacityCores = 64;
-      ramCapacityMiB = 256 * 1024;
-      hourlyCostUsd = 7.6;
-      networkTier = "roce-400g";
-    } else if (nodePool === "l4-shared") {
-      gpuProduct = "NVIDIA-L4-24GB";
-      gpuMode = "time-sliced";
-      physicalGpuCount = 2;
-      nvlinkDomainSize = 1;
-      cpuCapacityCores = 32;
-      ramCapacityMiB = 128 * 1024;
-      hourlyCostUsd = 2.4;
-      networkTier = "eth-100g";
-    } else if (nodePool === "cpu-standard") {
-      gpuProduct = "NONE";
-      gpuMode = "none";
-      physicalGpuCount = 0;
-      nvlinkDomainSize = 0;
-      cpuCapacityCores = 128;
-      ramCapacityMiB = 512 * 1024;
-      hourlyCostUsd = 1.8;
-      networkTier = "eth-100g";
-    }
-
-    const gpuLines: GpuLine[] = [];
-    let podCount = 0;
-
-    if (gpuMode === "whole") {
-      // Seed realistic post-churn holes & NVLink splits
-      const leaveFree = isHotspot
-        ? physicalGpuCount === 8
-          ? (i % 3) + 1 // 1..3 free GPUs scattered across H100/A100
-          : i % 2 === 0
-            ? 2 // L40S free GPUs stranded by CPU
-            : 1
-        : rng() < 0.35
-          ? 0
-          : rng() < 0.75
-            ? (i % 2) + 1
-            : 4;
-
-      const nvlinkSplit =
-        nodePool === "a100-whole" && (isHotspot ? i % 2 === 0 : i % 4 === 0);
-
-      for (let g = 0; g < physicalGpuCount; g++) {
-        const domainId = nvlinkDomainSize > 0 ? Math.floor(g / nvlinkDomainSize) : g;
-        let allocated = g < physicalGpuCount - leaveFree;
-        if (nvlinkSplit) {
-          // 2 allocated + 2 free in island 0, 2 allocated + 2 free in island 1 -> 4 free total, 0 contiguous 4-GPU island!
-          allocated = g % 4 < 2;
-        }
-        const utilProfile = allocated
-          ? runningProfileChoices[(i + g) % runningProfileChoices.length]
-          : null;
-        const targets = profileTargets(utilProfile, i * 0.3 + g * 0.7, 1);
-        const vramCap = gpuProduct === "NVIDIA-L40S-48GB" ? 49152 : 81920;
-        const wlId = allocated ? `wl-run-${nodePool.split("-")[0]}-${(i * 3 + g) % 64}` : null;
-        if (allocated && g % 2 === 0) podCount++;
-        gpuLines.push({
-          lineId: `gpu-${g}`,
-          physicalGpuIndex: g,
-          nvlinkDomainId: domainId,
-          profile: "whole",
-          gpuEquivalent: 1.0,
-          vramCapacityMiB: vramCap,
-          allocated,
-          podName: wlId ? `${wlId}-0` : null,
-          workloadId: wlId,
-          workloadType:
-            utilProfile === "idle-hoarder" ? "notebook-interactive" : "pretraining",
-          utilProfile,
-          computeUtilPct: allocated ? Math.round(targets.compute * 10) / 10 : 0,
-          vramAllocatedMiB: allocated ? vramCap : 0,
-          vramUtilPct: allocated ? Math.round(targets.vram * 10) / 10 : 0,
-        });
-      }
-    } else if (gpuMode === "mig") {
-      // 8 physical A100 GPUs: GPUs 0..3 split into 2x 3g.40gb, GPUs 4..7 split into 4x 1g.10gb (compact realistic)
-      for (let g = 0; g < 8; g++) {
-        const slices = g < 4 ? ["3g.40gb", "3g.40gb"] : ["2g.20gb", "2g.20gb", "1g.10gb"];
-        for (let s = 0; s < slices.length; s++) {
-          const prof = slices[s];
-          const eq = prof === "3g.40gb" ? 0.4286 : prof === "2g.20gb" ? 0.2857 : 0.1429;
-          const vramCap = prof === "3g.40gb" ? 40960 : prof === "2g.20gb" ? 20480 : 10240;
-          // Exhaust 3g.40gb slices while leaving 1g.10gb slices free -> MIG_PROFILE_MISMATCH
-          const allocated = prof === "3g.40gb" ? true : rng() < 0.62;
-          const utilProfile = allocated
-            ? runningProfileChoices[(i + g + s) % runningProfileChoices.length]
-            : null;
-          const targets = profileTargets(utilProfile, i * 0.2 + s, 1);
-          const wlId = allocated ? `wl-mig-srv-${(i + s) % 40}` : null;
-          if (allocated) podCount++;
-          gpuLines.push({
-            lineId: `gpu-${g}/mig-${s}`,
-            physicalGpuIndex: g,
-            nvlinkDomainId: g,
-            profile: prof,
-            gpuEquivalent: eq,
-            vramCapacityMiB: vramCap,
-            allocated,
-            podName: wlId ? `${wlId}-${s}` : null,
-            workloadId: wlId,
-            workloadType: "inference-realtime",
-            utilProfile,
-            computeUtilPct: allocated ? Math.round(targets.compute * 10) / 10 : 0,
-            vramAllocatedMiB: allocated ? vramCap : 0,
-            vramUtilPct: allocated ? Math.round(targets.vram * 10) / 10 : 0,
-          });
-        }
-      }
-    } else if (gpuMode === "time-sliced") {
-      for (let g = 0; g < 2; g++) {
-        for (let s = 0; s < 4; s++) {
-          const allocated = rng() < 0.72;
-          const utilProfile = allocated
-            ? s % 2 === 0
-              ? "bursty-inference"
-              : "idle-hoarder"
-            : null;
-          const targets = profileTargets(utilProfile, i * 0.4 + s, 1);
-          const wlId = allocated ? `wl-nb-shared-${(i + s) % 35}` : null;
-          if (allocated) podCount++;
-          gpuLines.push({
-            lineId: `gpu-${g}/slice-${s}`,
-            physicalGpuIndex: g,
-            nvlinkDomainId: g,
-            profile: "shared-1/4",
-            gpuEquivalent: 0.25,
-            vramCapacityMiB: 6144,
-            allocated,
-            podName: wlId ? `${wlId}-0` : null,
-            workloadId: wlId,
-            workloadType: "notebook-interactive",
-            utilProfile,
-            computeUtilPct: allocated ? Math.round(targets.compute * 10) / 10 : 0,
-            vramAllocatedMiB: allocated ? 6144 : 0,
-            vramUtilPct: allocated ? Math.round(targets.vram * 10) / 10 : 0,
-          });
-        }
-      }
-    }
-
-    let totalGpuEquivalents = 0;
-    let allocatedGpuEquivalents = 0;
-    let freeWholeGpus = 0;
-    let weightedCompute = 0;
-    let weightedVram = 0;
-    let idleHoardedCount = 0;
-
-    for (let j = 0; j < gpuLines.length; j++) {
-      const gl = gpuLines[j];
-      totalGpuEquivalents += gl.gpuEquivalent;
-      if (gl.allocated) {
-        allocatedGpuEquivalents += gl.gpuEquivalent;
-        weightedCompute += gl.computeUtilPct * gl.gpuEquivalent;
-        weightedVram += gl.vramUtilPct * gl.gpuEquivalent;
-        if (gl.computeUtilPct < 15) idleHoardedCount++;
-      } else if (gl.profile === "whole") {
-        freeWholeGpus += 1;
-      }
-    }
-
-    const freeGpuEquivalents = Math.max(0, totalGpuEquivalents - allocatedGpuEquivalents);
-
-    // Simulate CPU/RAM stranding on a subset of L40S and H100 nodes
-    const strandedHost =
-      freeGpuEquivalents >= 1 &&
-      ((nodePool === "l40s-whole" && (isHotspot ? i % 2 === 0 : i % 3 === 0)) ||
-        (nodePool === "h100-whole" && i % 11 === 0));
-
-    const allocRatio =
-      gpuMode === "none"
-        ? 0.78
-        : strandedHost
-          ? 0.97
-          : Math.min(
-              0.92,
-              0.22 +
-                (totalGpuEquivalents > 0
-                  ? (allocatedGpuEquivalents / totalGpuEquivalents) * 0.62
-                  : 0.5)
-            );
-
-    const cpuAllocatedCores = Math.min(
-      cpuCapacityCores,
-      strandedHost
-        ? cpuCapacityCores - 2
-        : Math.round(cpuCapacityCores * allocRatio)
-    );
-    const ramAllocatedMiB = Math.min(
-      ramCapacityMiB,
-      strandedHost && i % 4 === 0
-        ? ramCapacityMiB - 8 * 1024
-        : Math.round(ramCapacityMiB * (allocRatio * 0.94))
-    );
-
-    const cpuUtilPct =
-      Math.round(
-        Math.min(
-          99,
-          (cpuAllocatedCores / cpuCapacityCores) * (strandedHost ? 95 : 74)
-        ) * 10
-      ) / 10;
-    const ramUtilPct =
-      Math.round(
-        Math.min(
-          98,
-          (ramAllocatedMiB / ramCapacityMiB) * (strandedHost ? 91 : 79)
-        ) * 10
-      ) / 10;
-
-    const freeCpu = cpuCapacityCores - cpuAllocatedCores;
-    const freeRam = ramCapacityMiB - ramAllocatedMiB;
-    const isStrandedByCpuOrRam =
-      freeGpuEquivalents > 0 && (freeCpu < 4 || freeRam < 16 * 1024);
-    const isFragmented =
-      !isStrandedByCpuOrRam &&
-      gpuMode === "whole" &&
-      freeWholeGpus > 0 &&
-      freeWholeGpus < physicalGpuCount &&
-      freeWholeGpus <= 4;
-
-    if (gpuMode === "none") {
-      podCount = 6;
-    }
-
-    nodes.push({
-      name,
-      spine,
-      rack,
-      zone: "us-sim-1a",
-      nodePool,
-      networkTier,
-      gpuProduct,
-      gpuMode,
-      migStrategy,
-      physicalGpuCount,
-      nvlinkDomainSize,
-      hourlyCostUsd,
-      ready: true,
-      cpuCapacityCores,
-      cpuAllocatedCores,
-      cpuUtilPct,
-      ramCapacityMiB,
-      ramAllocatedMiB,
-      ramUtilPct,
-      gpuLines,
-      totalGpuEquivalents: Math.round(totalGpuEquivalents * 100) / 100,
-      allocatedGpuEquivalents: Math.round(allocatedGpuEquivalents * 100) / 100,
-      freeGpuEquivalents: Math.round(freeGpuEquivalents * 100) / 100,
-      freeWholeGpus,
-      avgGpuComputeUtilPct:
-        totalGpuEquivalents > 0
-          ? Math.round((weightedCompute / totalGpuEquivalents) * 10) / 10
-          : 0,
-      avgGpuVramUtilPct:
-        totalGpuEquivalents > 0
-          ? Math.round((weightedVram / totalGpuEquivalents) * 10) / 10
-          : 0,
-      isFragmented,
-      isStrandedByCpuOrRam,
-      isIdleHoarded: idleHoardedCount > 0,
-      podCount: Math.max(1, podCount),
-    });
+    nodes.push(buildOfflineNode(name, nodePool, spine, rack, {
+      index: i,
+      isHotspot,
+      rng,
+      runningProfileChoices,
+    }));
   }
 
   nodes.sort(

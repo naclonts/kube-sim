@@ -54,6 +54,7 @@ def test_rest_endpoints_gzip_cors_and_wire_contract() -> None:
         assert r_scen.status_code == 200
         scen = ScenariosResponse.model_validate(r_scen.json())
         assert [p.presetId for p in scen.presets] == [
+            "empty",
             "default-500",
             "fragmented-hotspot",
             "stress-2500",
@@ -122,6 +123,67 @@ def test_resilient_disconnected_startup_and_graceful_503(monkeypatch: pytest.Mon
         assert r_seed_1.status_code == 503
         r_seed_2 = client.post("/api/scenarios/default-500")
         assert r_seed_2.status_code == 503
+
+
+def test_empty_scenario_node_edits_and_import_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KUBE_SIM_DEMO_MODE", "only")
+    mgr = ClusterStateManager(enable_background_loops=False)
+    with TestClient(create_app(mgr)) as client:
+        with client.websocket_connect("/ws/stream") as ws:
+            assert json.loads(ws.receive_text())["type"] == "snapshot"
+            assert client.post("/api/scenarios/empty/apply").status_code == 200
+            assert json.loads(ws.receive_text())["seedingInProgress"]
+            assert not json.loads(ws.receive_text())["seedingInProgress"]
+            empty = json.loads(ws.receive_text())["snapshot"]
+            assert empty["activePreset"] == "empty"
+            assert empty["nodes"] == empty["workloads"] == []
+            assert empty["metrics"]["nodeCount"] == 0
+
+        assert client.post("/api/nodes", json={"name": "Bad Name", "type": "cpu-standard"}).status_code == 422
+        created = client.post("/api/nodes", json={"name": "dev-01", "type": "h100-whole"})
+        assert created.status_code == 200
+        snapshot = created.json()
+        assert snapshot["activePreset"] is None
+        assert snapshot["metrics"]["nodeCount"] == 1
+        assert snapshot["nodes"][0]["simulatorManaged"]
+        assert snapshot["nodes"][0]["freeWholeGpus"] == 8
+        assert client.post("/api/nodes", json={"name": "dev-01", "type": "cpu-standard"}).status_code == 409
+
+        exported = client.get("/api/scenarios/export")
+        assert exported.status_code == 200
+        saved = exported.json()
+
+        malformed = {**saved, "nodes": [saved["nodes"][0], saved["nodes"][0]]}
+        assert client.post("/api/scenarios/import", json=malformed).status_code == 422
+        assert client.get("/api/snapshot").json()["metrics"]["nodeCount"] == 1
+
+        removed = client.delete("/api/nodes/dev-01")
+        assert removed.status_code == 200
+        assert removed.json()["nodes"] == []
+        restored = client.post("/api/scenarios/import", json=saved)
+        assert restored.status_code == 200
+        assert restored.json()["nodes"] == snapshot["nodes"]
+
+
+def test_scenario_round_trip_preserves_workloads(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KUBE_SIM_DEMO_MODE", "only")
+    mgr = ClusterStateManager(enable_background_loops=False)
+    nodes, pods = generate_synthetic_cluster("default-500", override_node_count=40)
+    original = mgr.load_raw_cluster_state(nodes, pods, cluster_connected=False)
+    with TestClient(create_app(mgr)) as client:
+        saved = client.get("/api/scenarios/export").json()
+        assert len(saved["nodes"]) == 40
+        assert len(saved["pods"]) == original.metrics.runningPods + original.metrics.pendingPods + original.metrics.unschedulablePods
+        node_name = original.nodes[0].name
+        removed = client.delete(f"/api/nodes/{node_name}").json()
+        assert all(
+            pod["nodeName"] != node_name
+            for workload in removed["workloads"]
+            for pod in workload["pods"]
+        )
+        restored = client.post("/api/scenarios/import", json=saved)
+        assert restored.status_code == 200
+        assert restored.json()["workloads"] == [workload.model_dump() for workload in original.workloads]
 
 
 @pytest.mark.asyncio

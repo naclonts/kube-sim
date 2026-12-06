@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 WORKLOAD_NAMESPACE = "kube-sim-workloads"
-VALID_PRESETS = ("default-500", "fragmented-hotspot", "stress-2500", "stress-5000")
+VALID_PRESETS = ("empty", "default-500", "fragmented-hotspot", "stress-2500", "stress-5000")
 
 GPU_TOLERATIONS = [
     {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
@@ -448,6 +448,16 @@ def _build_topology_slots(
 def generate_scenario(preset_id: str) -> ScenarioPlan:
     if preset_id not in VALID_PRESETS:
         raise ValueError(f"Unknown preset '{preset_id}'. Valid: {', '.join(VALID_PRESETS)}")
+    if preset_id == "empty":
+        return ScenarioPlan(
+            preset_id=preset_id,
+            nodes=[],
+            baseline_running_pods=[],
+            scheduled_running_pods=[],
+            post_schedule_false_island_nodes=[],
+            pending_gang_pods=[],
+            unschedulable_pods=[],
+        )
 
     rng = random.Random(42 if preset_id != "fragmented-hotspot" else 1337)
 

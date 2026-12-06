@@ -8,8 +8,10 @@ import {
   HardDrive,
   Network,
   Server,
+  Trash2,
   X,
 } from "lucide-react";
+import { useState } from "react";
 import { clusterStore, useClusterStore } from "../store/clusterStore";
 import {
   formatGiB,
@@ -26,6 +28,10 @@ export function NodeInspectorDrawer() {
   useClusterStore((s) => s.tickVersion);
   const diagnosisByNode = useClusterStore((s) => s.diagnosisByNode);
   const workloads = useClusterStore((s) => s.workloads);
+  const connectionState = useClusterStore((s) => s.connectionState);
+  const scenarioBusy = useClusterStore((s) => s.scenarioBusy);
+  const seedingInProgress = useClusterStore((s) => s.seedingInProgress);
+  const [removeError, setRemoveError] = useState<{ nodeName: string; message: string } | null>(null);
 
   const node = clusterStore.getNodeByName(inspectedNodeName);
   if (!node) return null;
@@ -132,10 +138,10 @@ export function NodeInspectorDrawer() {
     >
       {/* Header */}
       <div className="flex items-start justify-between gap-2 border-b border-slate-800 px-4 py-3 bg-panel-950">
-        <div>
+        <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-cyan-400" />
-            <h2 className="font-mono text-sm font-bold text-slate-100">
+            <Server className="h-4 w-4 shrink-0 text-cyan-400" />
+            <h2 className="break-all font-mono text-sm font-bold text-slate-100">
               {node.name}
             </h2>
             <span
@@ -165,7 +171,7 @@ export function NodeInspectorDrawer() {
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={() => clusterStore.openYaml({ kind: "node", name: node.name })}
@@ -456,6 +462,30 @@ export function NodeInspectorDrawer() {
           )}
         </div>
       </div>
+
+      {node.simulatorManaged !== false && (
+        <div className="shrink-0 border-t border-slate-800 bg-panel-950 px-4 py-3">
+          <button
+            type="button"
+            disabled={scenarioBusy || seedingInProgress || (connectionState !== "live" && connectionState !== "offline-preview")}
+            onClick={async () => {
+              if (node.podCount > 0 && !window.confirm(`Remove ${node.name} and its simulated pods?`)) return;
+              setRemoveError(null);
+              if (!(await clusterStore.removeNode(node.name))) {
+                const message = clusterStore.getState().scenarioError;
+                if (message) setRemoveError({ nodeName: node.name, message });
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 font-mono text-xs text-rose-200 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            Remove node
+          </button>
+          {removeError?.nodeName === node.name && (
+            <p role="status" className="mt-2 text-xs text-rose-300">{removeError.message}</p>
+          )}
+        </div>
+      )}
     </div>
   );
 }

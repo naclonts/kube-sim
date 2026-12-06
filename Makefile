@@ -17,7 +17,7 @@ help:
 	@echo "  make cluster-up                   Create/start KWOK cluster 'kube-sim' (--runtime=binary)"
 	@echo "  make cluster-down                 Delete KWOK cluster 'kube-sim'"
 	@echo "  make cluster-status               Show live KWOK cluster & workload status"
-	@echo "  make seed [PRESET=...]            Seed scenario (default-500|fragmented-hotspot|stress-2500|stress-5000)"
+	@echo "  make seed [PRESET=...]            Seed scenario (empty|default-500|fragmented-hotspot|stress-2500|stress-5000)"
 	@echo "  make backend / backend-dev        Run FastAPI backend bridge on http://127.0.0.1:8765"
 	@echo "  make ui / ui-dev                  Run Vite web visualizer on http://127.0.0.1:5173"
 	@echo "  make test                         Run seeder, backend, and UI test suites"

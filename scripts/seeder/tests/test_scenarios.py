@@ -28,6 +28,7 @@ REQUIRED_NODE_LABELS = {
 class TestScenarioBlueprints(unittest.TestCase):
     def test_all_presets_satisfy_contract(self) -> None:
         expected_nodes = {
+            "empty": 0,
             "default-500": 500,
             "fragmented-hotspot": 500,
             "stress-2500": 2500,
@@ -80,6 +81,9 @@ class TestScenarioBlueprints(unittest.TestCase):
                     self.assertLessEqual(val, node_caps[nn][k], f"{preset}: {nn} overcommitted {k}")
 
             # Verify all 5 unschedulable pathology archetypes are represented
+            if preset == "empty":
+                self.assertFalse(all_pods)
+                continue
             unsched_ids = {
                 p["metadata"]["labels"]["kube-sim.io/workload-id"]
                 for p in plan.unschedulable_pods

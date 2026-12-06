@@ -11,7 +11,9 @@ from typing import Any
 
 import orjson
 from fastapi import HTTPException, WebSocket
+from httpx import HTTPError, HTTPStatusError
 
+from app import scenario_cluster
 from app.config import (
     SCENARIO_PRESETS,
     SEED_SCRIPT_PATH,
@@ -20,7 +22,7 @@ from app.config import (
     get_demo_mode,
     resolve_kubeconfig_path,
 )
-from app.demo_generator import generate_synthetic_cluster
+from app.demo_generator import generate_synthetic_cluster, make_scenario_node
 from app.diagnostics import (
     ClusterDiagnosticIndex,
     build_workloads_and_diagnoses,
@@ -34,12 +36,20 @@ from app.metrics import (
     compose_cluster_metrics,
     compute_static_cluster_metrics,
 )
+from app.scenario_files import (
+    build_scenario_file,
+    is_simulator_node,
+    is_simulator_pod,
+    validate_scenario_file,
+)
 from app.schemas import (
     ClusterMetrics,
     ClusterSnapshot,
     HealthResponse,
     NodeSnapshot,
     ScenarioApplyResponse,
+    ScenarioFile,
+    ScenarioNodeCreate,
     ScenarioPresetInfo,
     ScenariosResponse,
     WorkloadDiagnosis,
@@ -93,6 +103,8 @@ class ClusterStateManager:
         self._stop_event = asyncio.Event()
         self._bg_tasks: list[asyncio.Task[Any]] = []
         self._seed_task: asyncio.Task[Any] | None = None
+        self._scenario_lock = asyncio.Lock()
+        self._k8s_client: AsyncK8sClient | None = None
         self._ws_clients: set[WebSocket] = set()
 
         # Initialize empty compiled state (or demo fallback if enabled)
@@ -177,6 +189,7 @@ class ClusterStateManager:
 
         for pnode in parsed_nodes:
             snap, bindings = build_node_snapshot(pnode, bound_pods_by_node.get(pnode.name, []))
+            snap.simulatorManaged = is_simulator_node(self._raw_nodes.get(pnode.name, {}))
             node_snapshots.append(snap)
             all_bindings.append(bindings)
 
@@ -254,6 +267,154 @@ class ClusterStateManager:
             lastSeedError=self._last_seed_error,
         )
 
+    def _require_scenario_ready(self) -> None:
+        if self._seeding_in_progress:
+            raise HTTPException(status_code=409, detail="Scenario seeding is in progress")
+        if not (self._using_demo_data or self._k8s_client is not None):
+            raise HTTPException(status_code=503, detail="KWOK cluster is not connected")
+
+    async def _refresh_live_scenario(self, client: AsyncK8sClient) -> None:
+        nodes, pods = await scenario_cluster.read_cluster(client)
+        preset = await client.get_namespace_active_preset(WORKLOAD_NAMESPACE)
+        if client is not self._k8s_client:
+            raise HTTPException(status_code=503, detail="KWOK cluster disconnected during the change")
+        for store, resources in ((self._raw_nodes, nodes), (self._raw_pods, pods)):
+            store.clear()
+            store.update({resource["metadata"]["name"]: resource for resource in resources})
+        self._active_preset = preset
+
+    async def _publish_scenario(self) -> ClusterSnapshot:
+        self._compile_structural_state()
+        await self._broadcast_snapshot()
+        return self.get_snapshot()
+
+    def export_scenario(self) -> ScenarioFile:
+        self._require_scenario_ready()
+        if self._scenario_lock.locked():
+            raise HTTPException(status_code=409, detail="A scenario change is in progress")
+        try:
+            return build_scenario_file(
+                self._active_preset, list(self._raw_nodes.values()), list(self._raw_pods.values())
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def _k8s_mutation_error(self, exc: HTTPError) -> HTTPException:
+        if isinstance(exc, HTTPStatusError):
+            status = exc.response.status_code
+            if status in {400, 404, 409, 422}:
+                try:
+                    message = exc.response.json().get("message")
+                except ValueError:
+                    message = None
+                return HTTPException(status_code=status, detail=message or "KWOK rejected the change")
+        logger.warning("KWOK scenario change failed: %s", exc)
+        return HTTPException(status_code=503, detail="KWOK could not complete the scenario change")
+
+    async def create_scenario_node(self, request: ScenarioNodeCreate) -> ClusterSnapshot:
+        async with self._scenario_lock:
+            self._require_scenario_ready()
+            if request.name in self._raw_nodes:
+                raise HTTPException(status_code=409, detail=f"Node {request.name} already exists")
+            node = make_scenario_node(request.name, request.type)
+            client = self._k8s_client
+            if client is not None:
+                try:
+                    await scenario_cluster.create_node(client, node)
+                    await scenario_cluster.mark_scenario(client, None)
+                    await self._refresh_live_scenario(client)
+                except HTTPError as exc:
+                    raise self._k8s_mutation_error(exc) from exc
+            else:
+                self._raw_nodes[request.name] = node
+                self._active_preset = None
+            return await self._publish_scenario()
+
+    async def remove_scenario_node(self, name: str) -> ClusterSnapshot:
+        async with self._scenario_lock:
+            self._require_scenario_ready()
+            client = self._k8s_client
+            if client is not None:
+                try:
+                    await self._refresh_live_scenario(client)
+                except HTTPError as exc:
+                    raise self._k8s_mutation_error(exc) from exc
+            node = self._raw_nodes.get(name)
+            if node is None:
+                raise HTTPException(status_code=404, detail=f"Node {name} was not found")
+            if not is_simulator_node(node):
+                raise HTTPException(status_code=409, detail=f"Node {name} is outside the simulator scope")
+            pods = [
+                pod for pod in self._raw_pods.values()
+                if is_simulator_pod(pod) and (pod.get("spec") or {}).get("nodeName") == name
+            ]
+
+            if client is not None:
+                try:
+                    for pod in pods:
+                        await scenario_cluster.delete_resource(client, scenario_cluster.POD_PATH, pod)
+                    await scenario_cluster.delete_resource(client, scenario_cluster.NODE_PATH, node)
+                    await scenario_cluster.mark_scenario(client, None)
+                    await self._refresh_live_scenario(client)
+                except HTTPError as exc:
+                    raise self._k8s_mutation_error(exc) from exc
+            else:
+                del self._raw_nodes[name]
+                for pod in pods:
+                    del self._raw_pods[pod["metadata"]["name"]]
+                self._active_preset = None
+            return await self._publish_scenario()
+
+    async def import_scenario(self, saved: ScenarioFile) -> ClusterSnapshot:
+        async with self._scenario_lock:
+            self._require_scenario_ready()
+            nodes, pods = validate_scenario_file(saved)
+            client = self._k8s_client
+            if client is None:
+                self._raw_nodes = nodes
+                self._raw_pods = pods
+                self._active_preset = saved.activePreset
+            else:
+                try:
+                    await self._restore_live_scenario(client, saved.activePreset, nodes, pods)
+                except HTTPError as exc:
+                    raise self._k8s_mutation_error(exc) from exc
+            return await self._publish_scenario()
+
+    async def _restore_live_scenario(
+        self,
+        client: AsyncK8sClient,
+        preset: str | None,
+        nodes: dict[str, dict[str, Any]],
+        pods: dict[str, dict[str, Any]],
+    ) -> None:
+        current_nodes, current_pods = await scenario_cluster.read_cluster(client)
+        try:
+            current = build_scenario_file(self._active_preset, current_nodes, current_pods)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        backup_nodes, backup_pods = validate_scenario_file(current)
+        await scenario_cluster.preflight_restore(client, nodes, pods, current_nodes, current_pods)
+        try:
+            await scenario_cluster.replace_cluster(
+                client, nodes, pods, current_nodes, current_pods, preset
+            )
+        except (HTTPError, HTTPException):
+            try:
+                remaining_nodes, remaining_pods = await scenario_cluster.read_cluster(client)
+                await scenario_cluster.replace_cluster(
+                    client, backup_nodes, backup_pods, remaining_nodes, remaining_pods, current.activePreset
+                )
+                await self._refresh_live_scenario(client)
+                await self._publish_scenario()
+            except (HTTPError, HTTPException) as rollback_error:
+                logger.exception("KWOK scenario recovery failed")
+                raise HTTPException(
+                    status_code=503, detail="Restore was interrupted and KWOK could not recover the previous scenario"
+                ) from rollback_error
+            raise
+        await self._refresh_live_scenario(client)
+
     def diagnose(self, workload_id: str) -> WorkloadDiagnosis:
         wl = self._workloads_by_id.get(workload_id)
         if wl is None:
@@ -300,10 +461,10 @@ class ClusterStateManager:
                 status_code=400,
                 detail=f"Invalid preset_id '{preset_id}'. Must be one of {sorted(VALID_PRESET_IDS)}",
             )
-        if self._seeding_in_progress:
+        if self._seeding_in_progress or self._scenario_lock.locked():
             raise HTTPException(
                 status_code=409,
-                detail="Scenario seeding is already in progress",
+                detail="A scenario change is already in progress",
             )
 
         demo_mode = get_demo_mode()
@@ -490,9 +651,10 @@ class ClusterStateManager:
             try:
                 await self._dirty_event.wait()
                 await asyncio.sleep(0.5)
-                self._dirty_event.clear()
-                self._compile_structural_state()
-                await self._broadcast_snapshot()
+                async with self._scenario_lock:
+                    self._dirty_event.clear()
+                    self._compile_structural_state()
+                    await self._broadcast_snapshot()
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -507,11 +669,13 @@ class ClusterStateManager:
                 await client.connect()
                 await self._initial_k8s_sync_and_watch(client)
             except asyncio.CancelledError:
+                self._k8s_client = None
                 await client.close()
                 break
             except Exception as exc:
                 was_connected = self._cluster_connected
                 self._cluster_connected = False
+                self._k8s_client = None
                 if was_connected:
                     logger.warning("Lost connection to K8s cluster (%s); retrying every 2s", exc)
                     if get_demo_mode() == "fallback":
@@ -550,8 +714,8 @@ class ClusterStateManager:
         }
         self._cluster_connected = True
         self._using_demo_data = False
-        if preset:
-            self._active_preset = preset
+        self._k8s_client = client
+        self._active_preset = preset
 
         self._compile_structural_state()
         await self._broadcast_snapshot()
@@ -624,7 +788,11 @@ class ClusterStateManager:
                         target_store[key] = obj
                         self._dirty_event.set()
                     elif ev_type == "DELETED":
-                        if key in target_store:
+                        current = target_store.get(key)
+                        if current is not None and (
+                            (current.get("metadata") or {}).get("uid")
+                            == (obj.get("metadata") or {}).get("uid")
+                        ):
                             del target_store[key]
                             self._dirty_event.set()
             except WatchExpiredError:
@@ -638,7 +806,7 @@ class ClusterStateManager:
         while not self._stop_event.is_set():
             try:
                 preset = await client.get_namespace_active_preset(WORKLOAD_NAMESPACE)
-                if preset != self._active_preset and preset is not None:
+                if preset != self._active_preset:
                     self._active_preset = preset
                     self._dirty_event.set()
 
@@ -651,9 +819,9 @@ class ClusterStateManager:
                     rv = new_rv
                     if ev_type in {"ADDED", "MODIFIED"}:
                         annotations = (obj.get("metadata") or {}).get("annotations") or {}
-                        new_preset = annotations.get("kube-sim.io/active-preset")
-                        if new_preset and str(new_preset) != self._active_preset:
-                            self._active_preset = str(new_preset)
+                        new_preset = annotations.get("kube-sim.io/active-preset") or None
+                        if new_preset != self._active_preset:
+                            self._active_preset = new_preset
                             self._dirty_event.set()
             except WatchExpiredError:
                 rv = ""

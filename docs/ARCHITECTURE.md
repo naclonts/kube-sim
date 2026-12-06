@@ -53,6 +53,7 @@ WP-A MUST provide executable (`chmod +x`) scripts:
 ### 3.2 Required Scenario Presets
 | `preset_id` | Node Count | Topology (`Spines × Racks`) | Characteristics |
 | :--- | :--- | :--- | :--- |
+| `empty` | `0` | — | Starts with no simulated nodes or workloads. |
 | `default-500` | `500` | `4 Spines × 20 Racks` (5–8 nodes/rack) | Balanced fleet (`120` `h100-whole`, `100` `a100-whole`, `80` `a100-mig`, `80` `l40s-whole`, `60` `l4-shared`, `60` `cpu-standard`). ~1,100 Running pods across ~120 logical workloads, ~6 Pending gang-gated workloads (~28 pods), and ~24 Unschedulable workloads spanning **all 5 failure archetypes**. |
 | `fragmented-hotspot` | `500` | `4 Spines × 20 Racks` | Heavy post-churn GPU fragmentation (`1–2` free GPUs scattered across dozens of H100/A100 nodes), heavy CPU/RAM stranding on L40S nodes, high idle-hoarder ratio, and heavy multi-GPU queue pressure. |
 | `stress-2500` | `2500` | `8 Spines × 64 Racks` | Scale preset with 2,500 nodes across all 6 pools, ~4,500 Running pods (grouped into ~250 logical workloads) + ~40 Pending/Unschedulable workloads. |
@@ -164,7 +165,9 @@ metadata:
 - `GET /api/health` -> `HealthResponse`
 - `GET /api/snapshot` -> `ClusterSnapshot` (enable FastAPI `GZipMiddleware(minimum_size=1000)`)
 - `GET /api/scenarios` -> `ScenariosResponse`
-- `POST /api/scenarios/{preset_id}/apply` -> Validates `preset_id in {"default-500", "fragmented-hotspot", "stress-2500", "stress-5000"}`, spawns `<repo-root>/scripts/seed.sh --preset <preset_id>` asynchronously if not already seeding, broadcasts `seeding_status` on WebSocket, and triggers a fresh `snapshot` broadcast when complete.
+- `POST /api/scenarios/{preset_id}/apply` -> Validates `preset_id in {"empty", "default-500", "fragmented-hotspot", "stress-2500", "stress-5000"}`, spawns `<repo-root>/scripts/seed.sh --preset <preset_id>` asynchronously if not already seeding, broadcasts `seeding_status` on WebSocket, and triggers a fresh `snapshot` broadcast when complete.
+- `POST /api/nodes` with `{name, type}` creates a simulated node. `DELETE /api/nodes/{name}` removes a simulated node and its bound simulator pods. Both return a `ClusterSnapshot`.
+- `GET /api/scenarios/export` returns a versioned JSON scenario with simulated nodes and workload pods. `POST /api/scenarios/import` restores a scenario and returns a `ClusterSnapshot`. The simulator recomputes utilization after restoring the topology.
 - `GET /api/yaml/node/{node_name}`, `GET /api/yaml/pod/{pod_name}`, `GET /api/yaml/workload/{workload_id}` (all take `?include_managed_fields=false`) -> `YamlManifestResponse { kind: "Node"|"Pod"|"Workload", name, namespace|null, yaml, highlights[] }`. Node/Pod return the raw K8s manifest (`managedFields` stripped by default). Workload returns multi-doc YAML: a synthesized `kube-sim.io/v1alpha1 Workload` doc (replicas, gangScheduling, template, status) followed by every constituent Pod. `highlights` lists present sections (`spec.taints`, `spec.tolerations`, `spec.affinity`, `status.allocatable`, ...) so the UI can offer jump links. `WorkloadItem.pods` is uncapped (every pod of the workload). 404 on unknown IDs.
 - `GET /api/diagnose/{workload_id}` -> `WorkloadDiagnosis` (evaluates every node in the cluster against one representative pod of `workload_id` + gang/rack requirements so UI Click-to-Highlight X-Ray renders exact per-node rejection codes across all 500–5,000 nodes).
 
@@ -453,4 +456,4 @@ export interface WorkloadDiagnosis {
 3. **Workload Queue & Click-to-Highlight X-Ray Panel**:
    - Displays `Unschedulable`, `Pending (Gang / Queue)`, and `Running` tabs with failure category breakdown pills (`FRAGMENTED_GPU`, `STRANDED_BY_CPU`, `MIG_PROFILE_MISMATCH`, `NVLINK_DOMAIN_SPLIT`, `TOPOLOGY_RACK_MISMATCH`, `GANG_QUORUM_WAIT`).
    - Clicking any workload calls `GET /api/diagnose/{workloadId}` and activates **X-Ray Mode** across both the `<canvas>` Topology Map and the Virtualized Node Cards, coloring every node by its `NodeFitCode` (`FIT` emerald, `INSUFFICIENT_FREE_GPU` amber, `STRANDED_BY_CPU`/`STRANDED_BY_RAM` rose, `NVLINK_DOMAIN_SPLIT` violet, `MIG_MODE_MISMATCH` orange, `WRONG_GPU_SKU`/`CPU_ONLY_NODE` dimmed slate) and showing the node's exact `detail` reason right on the card!
-   - Includes a live Scenario Preset Switcher (`default-500`, `fragmented-hotspot`, `stress-2500`, `stress-5000`) wired to `POST /api/scenarios/{presetId}/apply` with live seeding progress indicator.
+   - The scenario dropdown applies presets with live seeding progress. Node controls add and remove simulated nodes, and Save and Load round-trip the current scenario as a JSON file.

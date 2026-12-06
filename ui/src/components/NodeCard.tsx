@@ -171,7 +171,17 @@ export function NodeCard({
                 }`}
               />
               <h3 className="font-mono text-xs font-bold text-slate-100 truncate">
-                {node.name}
+                <button
+                  type="button"
+                  className="block max-w-full truncate rounded text-left hover:text-cyan-200 focus-visible:ring-1 focus-visible:ring-cyan-400"
+                  aria-label={`Inspect node ${node.name}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onSelect(node.name);
+                  }}
+                >
+                  {node.name}
+                </button>
               </h3>
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] font-mono text-slate-400">

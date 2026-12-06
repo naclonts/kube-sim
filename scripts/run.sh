@@ -76,15 +76,16 @@ fi
 # 3. Start or resume KWOK cluster
 "${REPO_ROOT}/scripts/cluster.sh" up
 
-# 4. Seed cluster if empty or RESEED=1
+# 4. Seed a new cluster or force a reseed
 NODE_COUNT="$(kubectl --kubeconfig "${KUBECONFIG}" get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')"
-if [[ "${NODE_COUNT}" -eq 0 || "${RESEED}" == "1" ]]; then
+ACTIVE_PRESET="$(kubectl --kubeconfig "${KUBECONFIG}" get ns kube-sim-workloads -o jsonpath='{.metadata.annotations.kube-sim\.io/active-preset}' 2>/dev/null || true)"
+SEEDED_AT="$(kubectl --kubeconfig "${KUBECONFIG}" get ns kube-sim-workloads -o jsonpath='{.metadata.annotations.kube-sim\.io/seeded-at}' 2>/dev/null || true)"
+if [[ "${RESEED}" == "1" || ( "${NODE_COUNT}" -eq 0 && -z "${ACTIVE_PRESET}${SEEDED_AT}" ) ]]; then
   echo "[run] Seeding scenario preset '${PRESET}'..."
   "${REPO_ROOT}/scripts/seed.sh" --preset "${PRESET}"
   NODE_COUNT="$(kubectl --kubeconfig "${KUBECONFIG}" get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 else
-  ACTIVE_PRESET="$(kubectl --kubeconfig "${KUBECONFIG}" get ns kube-sim-workloads -o jsonpath='{.metadata.annotations.kube-sim\.io/active-preset}' 2>/dev/null || true)"
-  echo "[run] Reusing existing seeded cluster (${NODE_COUNT} nodes, preset=${ACTIVE_PRESET:-unknown}; pass RESEED=1 to reseed)."
+  echo "[run] Reusing existing cluster (${NODE_COUNT} nodes, preset=${ACTIVE_PRESET:-custom}; pass RESEED=1 to reseed)."
 fi
 
 # 5. Launch FastAPI Backend (:8765) & Vite Dev Server (:5173)

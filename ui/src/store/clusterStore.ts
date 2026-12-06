@@ -2,12 +2,17 @@ import { useSyncExternalStore } from "react";
 import {
   applyScenarioPreset,
   buildWsStreamUrl,
+  createNode,
+  deleteNode,
+  exportScenario,
   fetchScenarios,
   fetchSnapshot,
   fetchWorkloadDiagnosis,
+  importScenario,
 } from "../api/client";
 import {
   computeClusterMetricsFromNodes,
+  createOfflineNode,
   evaluateOfflineWorkloadDiagnosis,
   generateOfflineSnapshot,
   OFFLINE_PRESETS,
@@ -22,12 +27,14 @@ import type {
   NodeFitCode,
   NodeFitEvaluation,
   NodeSnapshot,
+  NodeType,
   NodeUtilTuple,
   ScenarioPresetInfo,
   ServerWsMessage,
   WorkloadDiagnosis,
   YamlTarget,
 } from "../types/cluster";
+import { downloadScenario, isOfflineScenario, readScenarioFile } from "../utils/scenarioFile";
 
 export type ActiveView = "nodes" | "workloads";
 
@@ -81,6 +88,9 @@ export interface ClusterStoreState {
   activePreset: string | null;
   seedingInProgress: boolean;
   seedingMessage: string | null;
+  scenarioBusy: boolean;
+  scenarioMessage: string | null;
+  scenarioError: string | null;
 
   presets: ScenarioPresetInfo[];
   metrics: ClusterMetrics;
@@ -119,6 +129,7 @@ export class ClusterStore {
   private state: ClusterStoreState;
   private listeners = new Set<() => void>();
   private nodeIndexByName = new Map<string, number>();
+  private snapshotReceived = false;
 
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
@@ -141,6 +152,9 @@ export class ClusterStore {
       activePreset: null,
       seedingInProgress: false,
       seedingMessage: null,
+      scenarioBusy: false,
+      scenarioMessage: null,
+      scenarioError: null,
 
       presets: OFFLINE_PRESETS,
       metrics: EMPTY_METRICS,
@@ -235,18 +249,15 @@ export class ClusterStore {
       if (scenariosRes.status === "fulfilled" && scenariosRes.value.presets.length > 0) {
         this.emit({
           presets: scenariosRes.value.presets,
-          activePreset:
-            scenariosRes.value.activePreset ?? this.state.activePreset,
-          seedingInProgress: scenariosRes.value.seedingInProgress,
         });
       }
 
       if (snapshotRes.status === "fulfilled") {
         // Only apply REST snapshot if WS hasn't already delivered a newer seq
-        if (this.state.nodes.length === 0 || snapshotRes.value.seq > this.state.seq) {
+        if (!this.snapshotReceived || snapshotRes.value.seq > this.state.seq) {
           this.applySnapshot(snapshotRes.value);
         }
-      } else if (this.state.nodes.length === 0 && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+      } else if (!this.snapshotReceived && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
         this.emit({
           connectionState: "backend-unreachable",
           backendError:
@@ -256,7 +267,7 @@ export class ClusterStore {
         });
       }
     } catch (err) {
-      if (!this.state.offlinePreview && this.state.nodes.length === 0) {
+      if (!this.state.offlinePreview && !this.snapshotReceived) {
         this.emit({
           connectionState: "backend-unreachable",
           backendError:
@@ -336,14 +347,14 @@ export class ClusterStore {
 
     this.emit({
       connectionState:
-        this.state.nodes.length > 0 ? "reconnecting" : "backend-unreachable",
+        this.snapshotReceived ? "reconnecting" : "backend-unreachable",
       backendError: reason,
     });
 
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.started || this.state.offlinePreview) return;
-      if (this.state.nodes.length === 0) {
+      if (!this.snapshotReceived) {
         void this.bootstrapRestAndWs();
       } else {
         this.connectWebSocket();
@@ -379,12 +390,13 @@ export class ClusterStore {
       this.emit({
         seedingInProgress: msg.seedingInProgress,
         seedingMessage: msg.message || null,
-        activePreset: msg.presetId ?? this.state.activePreset,
+        scenarioMessage: msg.seedingInProgress ? null : msg.message || null,
       });
     }
   }
 
   applySnapshot(snapshot: ClusterSnapshot): void {
+    this.snapshotReceived = true;
     const idxMap = new Map<string, number>();
     const nodes = snapshot.nodes;
     for (let i = 0; i < nodes.length; i++) {
@@ -515,7 +527,7 @@ export class ClusterStore {
 
   // Toggle built-in client-side offline preview (only used when backend unreachable or standalone dev/test)
   setOfflinePreview(enabled: boolean, presetId = "default-500"): void {
-    if (enabled === this.state.offlinePreview) return;
+    if (enabled === this.state.offlinePreview || this.state.scenarioBusy) return;
 
     if (enabled) {
       this.clearReconnectTimer();
@@ -528,6 +540,8 @@ export class ClusterStore {
         offlinePreview: true,
         connectionState: "offline-preview",
         backendError: null,
+        scenarioError: null,
+        scenarioMessage: null,
         presets: OFFLINE_PRESETS,
         selectedWorkloadId: null,
         diagnosis: null,
@@ -539,10 +553,15 @@ export class ClusterStore {
     } else {
       this.stopOfflineLoop();
       this.reconnectAttempt = 0;
+      this.snapshotReceived = false;
+      this.nodeIndexByName.clear();
       this.emit({
         offlinePreview: false,
         connectionState: "connecting",
         backendError: null,
+        activePreset: null,
+        scenarioError: null,
+        scenarioMessage: null,
         nodes: [],
         workloads: [],
         metrics: EMPTY_METRICS,
@@ -623,36 +642,160 @@ export class ClusterStore {
   }
 
   async switchScenarioPreset(presetId: string): Promise<void> {
-    if (this.state.seedingInProgress) return;
+    await this.runScenarioAction(async () => {
+      if (this.state.offlinePreview) {
+        const snap = generateOfflineSnapshot(presetId);
+        this.applySnapshot({ ...snap, seq: this.state.seq + 1 });
+        this.resetScenarioView();
+        return "Scenario applied.";
+      }
 
-    if (this.state.offlinePreview) {
-      this.emit({
-        seedingInProgress: true,
-        seedingMessage: `Generating offline '${presetId}' topology...`,
-      });
-      await new Promise((r) => window.setTimeout(r, 120));
-      const snap = generateOfflineSnapshot(presetId);
-      this.applySnapshot(snap);
-      this.emit({ seedingInProgress: false, seedingMessage: null });
-      return;
-    }
-
-    this.emit({
-      seedingInProgress: true,
-      seedingMessage: `Re-seeding KWOK cluster with preset '${presetId}'...`,
-      backendError: null,
-    });
-
-    try {
+      const snapshotVersion = this.state.snapshotVersion;
       await applyScenarioPreset(presetId);
+      if (this.state.snapshotVersion === snapshotVersion && !this.state.scenarioMessage) {
+        this.emit({
+          seedingInProgress: true,
+          seedingMessage: `Re-seeding KWOK cluster with preset '${presetId}'...`,
+        });
+      }
+      this.resetScenarioView();
+    });
+  }
+
+  addNode(name: string, type: NodeType): Promise<boolean> {
+    return this.runScenarioAction(async () => {
+      const nodeName = name.trim();
+      if (nodeName.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(nodeName)) {
+        throw new Error("Use up to 63 lowercase letters, numbers, and hyphens for the node name. Start and end with a letter or number.");
+      }
+      if (this.getNodeByName(nodeName)) throw new Error(`Node "${nodeName}" already exists.`);
+
+      if (this.state.offlinePreview) {
+        const nodes = [...this.state.nodes, createOfflineNode(nodeName, type)];
+        nodes.sort((a, b) =>
+          a.spine.localeCompare(b.spine) || a.rack.localeCompare(b.rack) || a.name.localeCompare(b.name)
+        );
+        this.applyOfflineScenario(nodes, this.state.workloads, null);
+      } else {
+        const snapshotVersion = this.state.snapshotVersion;
+        this.applyScenarioResponse(await createNode(nodeName, type), snapshotVersion);
+      }
+      this.inspectNode(nodeName, true);
+      return `Added node "${nodeName}".`;
+    });
+  }
+
+  removeNode(name: string): Promise<boolean> {
+    return this.runScenarioAction(async () => {
+      if (this.state.offlinePreview) {
+        const nodes = this.state.nodes.filter((node) => node.name !== name);
+        const workloads = this.state.workloads.flatMap((workload) => {
+          const removed = workload.pods.filter((pod) => pod.nodeName === name);
+          const running = nodes.length === 0
+            ? 0
+            : workload.runningPods - removed.filter((pod) => pod.phase === "Running").length;
+          const pending = workload.pendingPods - removed.filter((pod) => pod.phase === "Pending").length;
+          const unschedulable = workload.unschedulablePods -
+            removed.filter((pod) => pod.phase === "Unschedulable").length;
+          if (removed.length === 0 && running === workload.runningPods) return [workload];
+          if (running + pending + unschedulable === 0) return [];
+          return [{
+            ...workload,
+            phase: unschedulable ? "Unschedulable" as const : pending ? "Pending" as const : "Running" as const,
+            totalPods: running + pending + unschedulable,
+            runningPods: running,
+            pendingPods: pending,
+            unschedulablePods: unschedulable,
+            pods: workload.pods.filter((pod) => pod.nodeName !== name),
+          }];
+        });
+        this.applyOfflineScenario(nodes, workloads, null);
+      } else {
+        const snapshotVersion = this.state.snapshotVersion;
+        this.applyScenarioResponse(await deleteNode(name), snapshotVersion);
+      }
+      return `Removed node "${name}".`;
+    });
+  }
+
+  saveScenario(): Promise<boolean> {
+    return this.runScenarioAction(async () => {
+      const scenario = this.state.offlinePreview
+        ? {
+            version: 1,
+            mode: "offline",
+            activePreset: this.state.activePreset,
+            nodes: this.state.nodes,
+            workloads: this.state.workloads,
+          }
+        : await exportScenario();
+      downloadScenario(scenario);
+      return "Scenario saved.";
+    });
+  }
+
+  loadScenario(file: File): Promise<boolean> {
+    return this.runScenarioAction(async () => {
+      const data = readScenarioFile(await file.text(), this.state.offlinePreview ? "offline" : "live");
+      if (this.state.offlinePreview) {
+        if (!isOfflineScenario(data)) throw new Error("This file contains invalid Offline Preview scenario data.");
+        this.applyOfflineScenario(data.nodes, data.workloads, data.activePreset);
+      } else {
+        const snapshotVersion = this.state.snapshotVersion;
+        this.applyScenarioResponse(await importScenario(data), snapshotVersion);
+      }
+      this.resetScenarioView();
+      return "Scenario loaded.";
+    });
+  }
+
+  private async runScenarioAction(action: () => Promise<string | void>): Promise<boolean> {
+    if (
+      this.state.scenarioBusy || this.state.seedingInProgress ||
+      (!this.state.offlinePreview && this.state.connectionState !== "live")
+    ) return false;
+
+    this.emit({ scenarioBusy: true, scenarioError: null, scenarioMessage: null });
+    try {
+      const message = await action();
+      if (message) this.emit({ scenarioMessage: message });
+      return true;
     } catch (err) {
-      this.emit({
-        seedingInProgress: false,
-        seedingMessage: null,
-        backendError:
-          err instanceof Error ? err.message : `Failed to seed ${presetId}`,
-      });
+      this.emit({ scenarioError: err instanceof Error ? err.message : "Scenario action failed." });
+      return false;
+    } finally {
+      this.emit({ scenarioBusy: false });
     }
+  }
+
+  private applyScenarioResponse(snapshot: ClusterSnapshot, snapshotVersion: number): void {
+    if (this.state.snapshotVersion === snapshotVersion || snapshot.seq >= this.state.seq) {
+      this.applySnapshot(snapshot);
+    }
+  }
+
+  private applyOfflineScenario(
+    nodes: ClusterSnapshot["nodes"],
+    workloads: ClusterSnapshot["workloads"],
+    activePreset: string | null
+  ): void {
+    this.applySnapshot({
+      seq: this.state.seq + 1,
+      timestampMs: Date.now(),
+      clusterConnected: false,
+      activePreset,
+      seedingInProgress: false,
+      metrics: computeClusterMetricsFromNodes(nodes, workloads),
+      nodes,
+      workloads,
+    });
+  }
+
+  private resetScenarioView(): void {
+    this.inspectNode(null);
+    this.openYaml(null);
+    this.resetFilters();
+    void this.selectWorkloadForXRay(null);
   }
 
   setCanvasColorMode(mode: CanvasColorMode): void {

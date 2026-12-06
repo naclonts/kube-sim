@@ -57,6 +57,14 @@ To launch or force-reseed with a specific scenario preset:
 make run PRESET=fragmented-hotspot RESEED=1
 ```
 
+### Build and save a small scenario
+
+1. Choose **Empty Cluster** in the **Scenario preset** dropdown and click **Apply**. This resets the simulated nodes and workloads.
+2. In **Nodes & Topology**, enter a node name, choose a **Node type**, and click **Add node**. To remove a node and its assigned simulator pods, open the node inspector and click **Remove node**.
+3. Click **Save** to download the current scenario as JSON. Use **Load** to restore it from that file. Use the same simulator mode, live or **Offline Preview**, when loading a saved scenario.
+
+Use `make run PRESET=empty RESEED=1` to start with a fresh empty scenario from the command line. Plain `make run` resumes the initialized cluster, including a scenario with zero nodes.
+
 ---
 
 ### Individual Component Commands
@@ -74,6 +82,7 @@ This downloads `kwokctl` and `kwok` (`v0.7.0`, `linux/amd64`) into `./bin/`, sta
 make seed PRESET=default-500
 
 # Other built-in presets:
+make seed PRESET=empty
 make seed PRESET=fragmented-hotspot
 make seed PRESET=stress-2500
 make seed PRESET=stress-5000
@@ -101,6 +110,7 @@ make ui
 
 | Preset ID | Nodes | Topology | Description |
 | :--- | ---: | :--- | :--- |
+| `empty` | `0` | — | Start with no simulated nodes or workloads and add the node types your test needs. |
 | `default-500` | `500` | `4 Spines × 20 Racks/Spine` | Balanced heterogeneous fleet (`120` H100, `100` A100, `80` A100-MIG, `80` L40S, `60` L4-shared, `60` CPU) with Running, `SchedulingGated` Pending, and `Unschedulable` workloads across all 5 pathology modes. |
 | `fragmented-hotspot` | `500` | `4 Spines × 20 Racks/Spine` | Severe post-churn swiss-cheese GPU fragmentation (`1–2` free GPUs per node), heavy L40S CPU/RAM stranding, high `idle-hoarder` allocation waste, and heavy multi-GPU queue pressure. |
 | `stress-2500` | `2,500` | `8 Spines × 64 Racks` | Mid-large scale fleet (~4,000+ Running pods across ~190 logical workloads + Pending/Unschedulable queues). |

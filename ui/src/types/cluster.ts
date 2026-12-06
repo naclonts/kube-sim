@@ -1,6 +1,17 @@
 export type GpuMode = "whole" | "mig" | "time-sliced" | "none";
 export type WorkloadPhase = "Running" | "Pending" | "Unschedulable";
 
+export const NODE_TYPES = {
+  "cpu-standard": "CPU only",
+  "h100-whole": "H100 · 8 GPUs",
+  "a100-whole": "A100 · 8 GPUs",
+  "a100-mig": "A100 · MIG",
+  "l40s-whole": "L40S · 4 GPUs",
+  "l4-shared": "L4 · Shared",
+} as const;
+
+export type NodeType = keyof typeof NODE_TYPES;
+
 export type FailureCategory =
   | "NONE"
   | "FRAGMENTED_GPU"
@@ -43,6 +54,7 @@ export interface GpuLine {
 
 export interface NodeSnapshot {
   name: string;
+  simulatorManaged?: boolean;
   spine: string;
   rack: string;
   zone: string;

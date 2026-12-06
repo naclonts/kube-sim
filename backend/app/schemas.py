@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 GpuMode = Literal["whole", "mig", "time-sliced", "none"]
 WorkloadPhase = Literal["Running", "Pending", "Unschedulable"]
@@ -62,6 +62,7 @@ class GpuLine(WireModel):
 
 class NodeSnapshot(WireModel):
     name: str
+    simulatorManaged: bool = False
     spine: str
     rack: str
     zone: str
@@ -238,6 +239,21 @@ class ScenarioApplyResponse(WireModel):
     presetId: str
     seedingInProgress: bool
     message: str
+
+
+class ScenarioNodeCreate(WireModel):
+    name: str = Field(max_length=63, pattern=r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+    type: Literal[
+        "cpu-standard", "h100-whole", "a100-whole", "a100-mig", "l40s-whole", "l4-shared"
+    ]
+
+
+class ScenarioFile(WireModel):
+    version: Literal[1]
+    mode: Literal["live"]
+    activePreset: str | None
+    nodes: list[dict[str, Any]]
+    pods: list[dict[str, Any]]
 
 
 class HealthResponse(WireModel):

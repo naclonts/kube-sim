@@ -9,14 +9,14 @@ import {
   WifiOff,
 } from "lucide-react";
 import { clusterStore, useClusterStore } from "../store/clusterStore";
+import { ScenarioControls } from "./ScenarioControls";
 
 export function TopHeaderBar() {
   const connectionState = useClusterStore((s) => s.connectionState);
   const clusterConnected = useClusterStore((s) => s.clusterConnected);
   const offlinePreview = useClusterStore((s) => s.offlinePreview);
+  const scenarioBusy = useClusterStore((s) => s.scenarioBusy);
   const backendError = useClusterStore((s) => s.backendError);
-  const activePreset = useClusterStore((s) => s.activePreset);
-  const presets = useClusterStore((s) => s.presets);
   const seedingInProgress = useClusterStore((s) => s.seedingInProgress);
   const seedingMessage = useClusterStore((s) => s.seedingMessage);
   const seq = useClusterStore((s) => s.seq);
@@ -142,7 +142,8 @@ export function TopHeaderBar() {
               <button
                 type="button"
                 onClick={() => clusterStore.setOfflinePreview(false)}
-                className="inline-flex items-center gap-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200 border border-emerald-400/40 transition"
+                disabled={scenarioBusy}
+                className="inline-flex items-center gap-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200 border border-emerald-400/40 transition disabled:opacity-50"
               >
                 <Activity className="h-3 w-3" />
                 Connect Live Backend
@@ -170,39 +171,7 @@ export function TopHeaderBar() {
             </div>
           )}
 
-          <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-panel-950 p-0.5">
-            <span className="px-2 font-mono text-[10px] uppercase tracking-wider text-slate-400">
-              Scenario
-            </span>
-            {presets.map((preset) => {
-              const isActive = activePreset === preset.presetId;
-              return (
-                <button
-                  key={preset.presetId}
-                  type="button"
-                  disabled={seedingInProgress}
-                  onClick={() => void clusterStore.switchScenarioPreset(preset.presetId)}
-                  title={`${preset.title} — ${preset.description}`}
-                  className={`rounded-md px-2.5 py-1 font-mono text-[11px] transition flex items-center gap-1.5 ${
-                    isActive
-                      ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/45 font-semibold shadow-sm"
-                      : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/70 border border-transparent"
-                  } ${seedingInProgress ? "opacity-50 cursor-not-allowed" : ""}`}
-                >
-                  <span>{preset.presetId}</span>
-                  <span
-                    className={`text-[9px] px-1 rounded ${
-                      isActive
-                        ? "bg-cyan-400/20 text-cyan-200"
-                        : "bg-slate-800 text-slate-400"
-                    }`}
-                  >
-                    {preset.nodeCount}n
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          <ScenarioControls />
         </div>
       </div>
     </header>

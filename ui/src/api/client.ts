@@ -1,11 +1,48 @@
 import type {
   ClusterSnapshot,
   HealthResponse,
+  NodeType,
   ScenariosResponse,
   WorkloadDiagnosis,
   YamlKind,
   YamlManifestResponse,
 } from "../types/cluster";
+
+async function scenarioRequest<T>(url: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(url, options);
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = payload?.detail;
+    throw new Error(
+      typeof detail === "string" ? detail : `Scenario request failed (${response.status}).`
+    );
+  }
+  return payload as T;
+}
+
+export function createNode(name: string, type: NodeType): Promise<ClusterSnapshot> {
+  return scenarioRequest("/api/nodes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, type }),
+  });
+}
+
+export function deleteNode(name: string): Promise<ClusterSnapshot> {
+  return scenarioRequest(`/api/nodes/${encodeURIComponent(name)}`, { method: "DELETE" });
+}
+
+export function exportScenario(): Promise<unknown> {
+  return scenarioRequest("/api/scenarios/export");
+}
+
+export function importScenario(scenario: object): Promise<ClusterSnapshot> {
+  return scenarioRequest("/api/scenarios/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(scenario),
+  });
+}
 
 export async function fetchYaml(
   kind: YamlKind,
