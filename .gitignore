@@ -23,3 +23,5 @@ dist/
 *.log
 .env
 .env.local
+
+tmp/
